@@ -1,0 +1,4871 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..ba9a4e2
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,12 @@
++# artefacts Kbuild / paquets (ne jamais versionner ni empaqueter)
++*.o
++*.ko
++*.mod
++*.mod.c
++*.cmd
++*.d
++*.a
++*.dwo
++Module.symvers
++modules.order
++/out/
+diff --git a/README.md b/README.md
+index d438134..6f62ad2 100644
+--- a/README.md
++++ b/README.md
+@@ -1 +1,111 @@
+-CIXTECH NPU open-source driver for kernel 7 and above 
+\ No newline at end of file
++# Pilote NPU CIX (ArmChina Zhouyi V3) — noyau 7.x
++
++Pilote noyau `aipu.ko` du NPU du SoC **CIX SKY1 / CD8180** (Orange Pi 6 Plus,
++Radxa Orion O6) pour **Ubuntu 26.04 LTS aarch64, Linux 7.x**. Il expose
++`/dev/aipu` au pilote utilisateur Compass NOE (UMD).
++
++## Installation recommandée : paquet DKMS
++
++```sh
++sudo apt install dkms linux-headers-$(uname -r) build-essential
++make -f npu.mk deb                      # -> out/aipu-dkms_6.0.2-1_all.deb
++sudo apt install ./out/aipu-dkms_6.0.2-1_all.deb
++ls -l /dev/aipu && dmesg | grep -i aipu
++```
++
++DKMS recompile le module à chaque mise à jour du noyau et le signe avec la clé
++MOK DKMS si Secure Boot est actif. Le paquet installe aussi :
++
++| Fichier | Rôle |
++|---|---|
++| `/usr/src/aipu-6.0.2/` | sources pour DKMS |
++| `/usr/lib/udev/rules.d/60-aipu.rules` | `/dev/aipu` en 0660, groupe `render`, ACL de session (`uaccess`) |
++| `/usr/include/misc/armchina_aipu.h` | en-tête UAPI pour l'UMD |
++
++Accès pour un service (hors session graphique) : `sudo usermod -aG render <compte>`.
++
++### Module précompilé (carte sans en-têtes noyau)
++
++```sh
++packaging/build-deb.sh --kmod --kdir /lib/modules/$(uname -r)/build
++# compilation croisée depuis x86_64 :
++packaging/build-deb.sh --kmod --kdir ~/linux-7.0 --cross aarch64-linux-gnu-
++```
++
++Produit `aipu-modules-<kver>_6.0.2-1_arm64.deb`, lié à ce seul noyau (exclusif
++avec `aipu-dkms`).
++
++## Compilation manuelle
++
++```sh
++make -f npu.mk                 # out/aipu.ko pour le noyau courant
++make -f npu.mk check           # vérifications préalables
++sudo make -f npu.mk install    # /lib/modules/<kver>/updates + depmod
++sudo make -f npu.mk load       # modprobe aipu
++# croisée : make -f npu.mk KDIR=~/linux-7.0 CROSS_COMPILE=aarch64-linux-gnu-
++```
++
++Options (`npu.mk`, `driver/Makefile`, `dkms.conf`) :
++
++| Option | Défaut | Effet |
++|---|---|---|
++| `BUILD_NPU_DEVFREQ` | `n` | DVFS : nécessite `scmi_device_*()` du noyau vendeur CIX |
++| `AIPU_SKIP_IOVA_RESERVE` | `n` | ne pas réserver les fenêtres IOVA interdites ; repli sur une limite DMA de 3 Go |
++| `COMPASS_DRV_BTENVAR_KMD_VERSION` | `5.11.0` | version annoncée à l'UMD |
++
++Intégration dans l'arbre noyau : `driver/armchina-npu/` (Kconfig + Makefile
++in-tree, module `armchina_npu.ko`).
++
++## Tests
++
++```sh
++# test d'exécution sans carte (QEMU virt arm64 + SMMUv3, registres émulés)
++tests/qemu/run.sh /chemin/vers/linux-7.0     # noyau arm64 compilé (Image + Module.symvers)
++```
++
++## Corrections principales (v6.0.2)
++
++**Compatibilité Linux 7.x**
++- `MAX_ORDER` n'existe plus (`MAX_PAGE_ORDER`) : erreur de compilation corrigée.
++- Copie locale de `struct iommu_dma_cookie` (privée, format 5.x) : depuis 6.15
++  le champ `type` a disparu, `reserve_iova()` travaillait 8 octets à côté →
++  oops au chargement. Remplacée par `domain->cookie_type` + invariant « `iovad`
++  premier membre », PFN calculés avec la granule réelle du domaine.
++- `request_irq(IRQF_ONESHOT)` sans gestionnaire threadé : `WARN_ON_ONCE` en 7.0.
++
++**Trouvés par test d'exécution (QEMU arm64, noyau 7.0, SMMUv3)**
++- `REQ_BUF` : l'échec de l'allocation était masqué (`return 0`), l'UMD recevait
++  une adresse NPU non initialisée.
++- Propriété DT/ACPI `gm-policy` absente → sonde en échec (`-EINVAL`).
++
++**Robustesse / concurrence**
++- Recherches de région en contexte IRQ protégées par un `rwlock` (un mutex
++  était pris en IRQ dure) ; région retirée de la liste avant d'être libérée.
++- Recherche + libération sous le même verrou (double `FREE_BUF` concurrent).
++- `free_irq()` avant destruction de la workqueue ; `IRQ_NONE` si rien en attente.
++- Pointeurs de fonction SoC NULL appelés quand l'utilisateur active le
++  profilage (`enable_prof`) → oops en IRQ.
++- Fuites : références PM runtime (sysfs, ACPI), nœuds DT, tête TCB, dma-buf importés.
++- Section `__init` appelée depuis `probe()`.
++- Reprise après veille : structure `cfg` non initialisée.
++
++**Sécurité (`/dev/aipu`)**
++- `partition_id`/`core_id` (`__u32`) convertis en `int` : indice négatif → accès
++  hors bornes depuis l'espace utilisateur.
++- `mmap` et `FREE_BUF` : contrôle de propriétaire (et de taille pour `mmap`) ;
++  un processus pouvait lire ou libérer les tampons d'un autre.
++- `QUERY_STATUS` : taille d'allocation bornée, `copy_to_user` → `-EFAULT`.
++- Nœud en `0660` au lieu de `0666`.
++
++**Performance**
++- `CACHE_FLUSH`/`CACHE_INVALID` traitaient toute la région (jusqu'à 3 Go,
++  ~50 M d'instructions `dc` mutex tenu) au lieu du tampon demandé.
++
++## Limites connues
++
++- Compilé (croisé) sans avertissement contre Linux 7.0 arm64 (modpost complet).
++  Testé sous QEMU (virt + SMMUv3, registres NPU émulés en RAM) : chargement,
++  sonde, ioctl, mmap, déchargement ×2. Pas encore validé sur la carte
++  (inférence NOE réelle, IRQ, veille/reprise, chemin ACPI).
++- `BUILD_NPU_DEVFREQ=y` ne compile qu'avec le noyau vendeur CIX.
++- Le chemin Zhouyi V3_2 (non utilisé sur SKY1) n'a reçu que des correctifs ciblés.
+diff --git a/driver/armchina-npu/Makefile b/driver/armchina-npu/Makefile
+index 04e8e4e..d9388fa 100755
+--- a/driver/armchina-npu/Makefile
++++ b/driver/armchina-npu/Makefile
+@@ -1,85 +1,46 @@
+ # SPDX-License-Identifier: GPL-2.0
+ #
+-# Out-of-tree Kbuild file for the ArmChina Zhouyi V3 NPU on CIX SKY1 / CD8180
+-# (Orange Pi 6 Plus). Driven by ../npu.mk or by DKMS (dkms.conf).
++# Kbuild IN-TREE du pilote NPU ArmChina Zhouyi (drivers/misc/armchina-npu).
+ #
+-# Knobs (command line or environment):
+-#   BUILD_AIPU_VERSION_KMD           BUILD_ZHOUYI_V3 (only value supported)
+-#   BUILD_TARGET_PLATFORM_KMD        BUILD_PLATFORM_SKY1 (only value supported)
+-#   COMPASS_DRV_BTENVAR_KMD_VERSION  version string reported to the UMD
+-#   BUILD_NPU_DEVFREQ=y|n            DVFS, needs scmi_device_*() (CIX vendor kernel)
+-#   AIPU_SKIP_IOVA_RESERVE=y|n       skip the "never map" IOVA reservation
+-
+-BUILD_AIPU_VERSION_KMD          ?= BUILD_ZHOUYI_V3
+-BUILD_TARGET_PLATFORM_KMD       ?= BUILD_PLATFORM_SKY1
+-COMPASS_DRV_BTENVAR_KMD_VERSION ?= 5.11.0
+-BUILD_NPU_DEVFREQ               ?= n
+-AIPU_SKIP_IOVA_RESERVE          ?= n
+-
+-ifneq ($(KERNELRELEASE),)
+-# ------------------------------------------------------------------ Kbuild
+-ifneq ($(BUILD_AIPU_VERSION_KMD),BUILD_ZHOUYI_V3)
+-$(error aipu: only BUILD_AIPU_VERSION_KMD=BUILD_ZHOUYI_V3 is supported by this Kbuild)
+-endif
+-ifneq ($(BUILD_TARGET_PLATFORM_KMD),BUILD_PLATFORM_SKY1)
+-$(error aipu: only BUILD_TARGET_PLATFORM_KMD=BUILD_PLATFORM_SKY1 is supported by this Kbuild)
+-endif
++# Intégration :
++#   drivers/misc/Kconfig  : source "drivers/misc/armchina-npu/Kconfig"
++#   drivers/misc/Makefile : obj-$(CONFIG_ARMCHINA_NPU) += armchina-npu/
++#
++# Ce fichier était auparavant une copie de driver/Makefile (Kbuild hors
++# arbre, chemins "armchina-npu/..." et obj-m := aipu.o) : inclus depuis
++# drivers/misc, il cherchait armchina-npu/armchina-npu/*.c et ignorait
++# totalement les choix Kconfig. Il pilote désormais la compilation à partir
++# des symboles CONFIG_ARMCHINA_NPU_* (module : armchina_npu.ko).
++#
++# Les builds HORS arbre (npu.mk, DKMS) utilisent driver/Makefile (aipu.ko).
+ 
+-AIPU_DIR := $(src)/armchina-npu
++obj-$(CONFIG_ARMCHINA_NPU) += armchina_npu.o
+ 
+-ccflags-y += -DCONFIG_SKY1 \
+-             -DCONFIG_ARMCHINA_NPU_ARCH_V3 \
+-             -D$(BUILD_AIPU_VERSION_KMD) \
+-             -D$(BUILD_TARGET_PLATFORM_KMD) \
+-             -DKMD_VERSION=\"$(COMPASS_DRV_BTENVAR_KMD_VERSION)\" \
+-             -I$(AIPU_DIR) \
+-             -I$(AIPU_DIR)/include \
+-             -I$(AIPU_DIR)/zhouyi
++ccflags-y += -I$(src) -I$(src)/include -I$(src)/zhouyi
+ 
+-ifeq ($(BUILD_NPU_DEVFREQ),y)
+-ccflags-y += -DCONFIG_ENABLE_DEVFREQ
+-endif
+-ifeq ($(AIPU_SKIP_IOVA_RESERVE),y)
+-ccflags-y += -DAIPU_SKIP_IOVA_RESERVE
+-endif
++# Macros historiques attendues par le code (#ifdef CONFIG_SKY1, ...)
++ccflags-$(CONFIG_ARMCHINA_NPU_SOC_SKY1)       += -DCONFIG_SKY1 -DBUILD_PLATFORM_SKY1
++ccflags-$(CONFIG_ARMCHINA_NPU_SKY1_DEVFREQ)   += -DCONFIG_ENABLE_DEVFREQ
++ccflags-$(CONFIG_ARMCHINA_NPU_ARCH_V3)        += -DBUILD_ZHOUYI_V3
++ccflags-$(CONFIG_ARMCHINA_NPU_ARCH_V3_2)      += -DBUILD_ZHOUYI_V3_2
+ 
+-# Vendor code is not prototype-clean; keep CONFIG_WERROR kernels building.
++# Code vendeur sans prototypes systématiques : garder les noyaux
++# CONFIG_WERROR=y compilables.
+ ccflags-y += -Wno-missing-prototypes -Wno-unused-label -Wno-unused-function
+ 
+-obj-m := aipu.o
+-aipu-y := armchina-npu/sky1/sky1.o \
+-          armchina-npu/aipu.o \
+-          armchina-npu/aipu_common.o \
+-          armchina-npu/aipu_io.o \
+-          armchina-npu/aipu_irq.o \
+-          armchina-npu/aipu_job_manager.o \
+-          armchina-npu/aipu_mm.o \
+-          armchina-npu/aipu_dma_buf.o \
+-          armchina-npu/aipu_priv.o \
+-          armchina-npu/aipu_tcb.o \
+-          armchina-npu/zhouyi/zhouyi.o \
+-          armchina-npu/zhouyi/v3.o \
+-          armchina-npu/zhouyi/v3_priv.o
+-
+-else
+-# ------------------------------------------------------------------ wrapper
+-KDIR ?= /lib/modules/$(shell uname -r)/build
+-PWD  := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+-
+-KBUILD_ARGS := -C $(KDIR) M=$(PWD) \
+-	BUILD_AIPU_VERSION_KMD=$(BUILD_AIPU_VERSION_KMD) \
+-	BUILD_TARGET_PLATFORM_KMD=$(BUILD_TARGET_PLATFORM_KMD) \
+-	COMPASS_DRV_BTENVAR_KMD_VERSION=$(COMPASS_DRV_BTENVAR_KMD_VERSION) \
+-	BUILD_NPU_DEVFREQ=$(BUILD_NPU_DEVFREQ) \
+-	AIPU_SKIP_IOVA_RESERVE=$(AIPU_SKIP_IOVA_RESERVE)
+-
+-.PHONY: all modules modules_install clean
+-all modules:
+-	$(MAKE) $(KBUILD_ARGS) modules
+-
+-modules_install:
+-	$(MAKE) $(KBUILD_ARGS) modules_install
+-
+-clean:
+-	$(MAKE) $(KBUILD_ARGS) clean
+-endif
++# Cœur commun
++armchina_npu-y := aipu.o \
++                  aipu_common.o \
++                  aipu_io.o \
++                  aipu_irq.o \
++                  aipu_job_manager.o \
++                  aipu_mm.o \
++                  aipu_dma_buf.o \
++                  aipu_priv.o \
++                  aipu_tcb.o
++
++# Architectures Zhouyi et glue SoC (ces fichiers ajoutent à armchina_npu-*)
++include $(src)/zhouyi/Makefile
++include $(src)/default/Makefile
++include $(src)/r329/Makefile
++include $(src)/sky1/Makefile
+diff --git a/driver/armchina-npu/aipu_common.c b/driver/armchina-npu/aipu_common.c
+index 575f88d..2f11ebe 100755
+--- a/driver/armchina-npu/aipu_common.c
++++ b/driver/armchina-npu/aipu_common.c
+@@ -16,29 +16,63 @@
+ #define ADDR_ONLY  1
+ 
+ #ifdef CONFIG_SYSFS
++/*
++ * Prise/libération d'une référence PM runtime autour des accès registres
++ * depuis sysfs. Lire un registre d'un NPU dont les domaines d'alimentation
++ * sont coupés provoque une SError (arrêt du noyau) sur arm64.
++ */
++static int aipu_common_pm_get(struct aipu_priv *aipu)
++{
++#ifdef CONFIG_SKY1
++	return sky1_npu_pm_runtime_get_sync(aipu->dev);
++#else
++	return 0;
++#endif
++}
++
++static void aipu_common_pm_put(struct aipu_priv *aipu)
++{
++#ifdef CONFIG_SKY1
++	sky1_npu_pm_runtime_put(aipu->dev);
++#endif
++}
++
++/* drvdata == aipu_priv une fois la sonde terminée ; NULL avant */
++static struct aipu_partition *aipu_common_get_partition(struct device *dev,
++							 struct aipu_priv **out)
++{
++	struct aipu_priv *aipu = dev_get_drvdata(dev);
++
++	if (out)
++		*out = aipu;
++	return aipu ? READ_ONCE(aipu->partitions) : NULL;
++}
++
+ ssize_t aipu_common_ext_register_sysfs_show(struct device *dev,
+ 					    struct device_attribute *attr,
+ 					    char *buf)
+ {
+ 	int ret = 0;
+ 	char tmp[512];
+-	struct platform_device *p_dev = container_of(dev, struct platform_device, dev);
+-	struct aipu_priv *aipu = platform_get_drvdata(p_dev);
+-	struct aipu_partition *partition = aipu->partitions;
++	struct aipu_priv *aipu = NULL;
++	struct aipu_partition *partition = aipu_common_get_partition(dev, &aipu);
+ 
+ 	if (unlikely(!partition))
+ 		return 0;
+ 
+-#ifdef CONFIG_SKY1
+-       sky1_npu_pm_runtime_get_sync(aipu->dev);
+-#endif
+ 	if (get_soc_ops(partition) &&
+ 	    get_soc_ops(partition)->is_clk_enabled &&
+ 	    !get_soc_ops(partition)->is_clk_enabled(dev, get_soc(partition))) {
+-		return snprintf(buf, MAX_CHAR_SYSFS,
+-		    "AIPU is suspended and external registers cannot be read!\n");
++		return sysfs_emit(buf, "AIPU is suspended and external registers cannot be read!\n");
+ 	}
+ 
++	/*
++	 * L'original ignorait l'échec du réveil et lisait quand même les
++	 * registres, et ne relâchait pas la référence sur le chemin ci-dessus.
++	 */
++	if (aipu_common_pm_get(aipu) < 0)
++		return sysfs_emit(buf, "AIPU cannot be resumed: registers not readable\n");
++
+ 	ret += snprintf(tmp, 512, "----------------------------------------------\n");
+ 	strcat(buf, tmp);
+ 	ret += snprintf(tmp, 512, "   AIPU External Register Values\n");
+@@ -53,9 +87,7 @@ ssize_t aipu_common_ext_register_sysfs_show(struct device *dev,
+ 	ret += snprintf(tmp, 512, "----------------------------------------------\n");
+ 	strcat(buf, tmp);
+ 
+-#ifdef CONFIG_SKY1
+-       sky1_npu_pm_runtime_put(aipu->dev);
+-#endif
++	aipu_common_pm_put(aipu);
+ 	return ret;
+ }
+ 
+@@ -63,69 +95,55 @@ ssize_t aipu_common_ext_register_sysfs_store(struct device *dev,
+ 					     struct device_attribute *attr,
+ 					     const char *buf, size_t count)
+ {
+-	struct platform_device *p_dev = container_of(dev, struct platform_device, dev);
+-	struct aipu_priv *aipu = platform_get_drvdata(p_dev);
+-	struct aipu_partition *partition = aipu->partitions;
+-	int ret = 0;
+-	int value[2] = { 0 };
++	struct aipu_priv *aipu = NULL;
++	struct aipu_partition *partition = aipu_common_get_partition(dev, &aipu);
++	ssize_t ret = count;
++	u32 value[2] = { 0 };
+ 	struct aipu_io_req io_req;
+ 
++	if (unlikely(!partition))
++		return -ENODEV;
++
+ 	if (get_soc_ops(partition) &&
+ 	    get_soc_ops(partition)->is_clk_enabled &&
+ 	    !get_soc_ops(partition)->is_clk_enabled(dev, get_soc(partition)))
+-		return 0;
+-
+-#ifdef CONFIG_SKY1
+-       sky1_npu_pm_runtime_get_sync(aipu->dev);
+-#endif
++		return -EBUSY;
+ 
+-	ret = sscanf(buf, "%x %x", &value[0], &value[1]);
+-	if (ret == ADDR_VALUE) {
+-		io_req.rw = AIPU_IO_WRITE;
+-		io_req.offset = value[0];
+-		io_req.value = value[1];
+-		dev_info(dev, "[SYSFS] write 0x%x into register offset 0x%x", value[1], value[0]);
+-		if (io_req.offset % 4 == 0) {
+-			partition->ops->io_rw(partition, &io_req);
+-		} else {
+-			dev_err(dev, "0x%x invalid address! 4 bytes alignment!\n", value[0]);
+-			return -EINVAL;
+-		}
+-	} else {
++	/* analyse AVANT de réveiller le NPU : pas de référence PM à relâcher */
++	if (sscanf(buf, "%x %x", &value[0], &value[1]) != ADDR_VALUE) {
+ 		dev_info(dev, "echo \"addr_hex  value_hex\" > ext_registers\n");
+ 		return -EINVAL;
+ 	}
+ 
++	if (value[0] % 4) {
++		dev_err(dev, "0x%x invalid address! 4 bytes alignment!\n", value[0]);
++		return -EINVAL;
++	}
+ 
+-#ifdef CONFIG_SKY1
+-       sky1_npu_pm_runtime_put(aipu->dev);
+-#endif
+-
+-	return count;
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
++	if (aipu_common_pm_get(aipu) < 0)
++		return -EIO;
+ 
++	memset(&io_req, 0, sizeof(io_req));
++	io_req.rw = AIPU_IO_WRITE;
++	io_req.offset = value[0];
++	io_req.value = value[1];
++	dev_info(dev, "[SYSFS] write 0x%x into register offset 0x%x", value[1], value[0]);
++	if (partition->ops->io_rw(partition, &io_req))
++		ret = -EINVAL;
+ 
++	/* l'original sortait sur erreur sans relâcher la référence PM */
++	aipu_common_pm_put(aipu);
++	return ret;
+ }
+ 
+ ssize_t aipu_common_clock_sysfs_show(struct device *dev,
+ 				     struct device_attribute *attr,
+ 				     char *buf)
+ {
+-	struct platform_device *p_dev = container_of(dev, struct platform_device, dev);
+-	struct aipu_priv *aipu = platform_get_drvdata(p_dev);
+-	struct aipu_partition *partition = aipu->partitions;
++	struct aipu_partition *partition = aipu_common_get_partition(dev, NULL);
++
++	if (unlikely(!partition))
++		return sysfs_emit(buf, "AIPU is not initialized.\n");
+ 
+ 	/*
+ 	 * If SoC level provides no clock operations,
+@@ -146,9 +164,7 @@ ssize_t aipu_common_clock_sysfs_store(struct device *dev,
+ {
+ 	int do_suspend = 0;
+ 	int do_resume = 0;
+-	struct platform_device *p_dev = container_of(dev, struct platform_device, dev);
+-	struct aipu_priv *aipu = platform_get_drvdata(p_dev);
+-	struct aipu_partition *partition = aipu->partitions;
++	struct aipu_partition *partition = aipu_common_get_partition(dev, NULL);
+ 
+ 	if (unlikely(!partition))
+ 		return count;
+@@ -183,9 +199,10 @@ ssize_t aipu_common_clock_sysfs_store(struct device *dev,
+ ssize_t aipu_common_disable_sysfs_show(struct device *dev, struct device_attribute *attr,
+ 				       char *buf)
+ {
+-	struct platform_device *p_dev = container_of(dev, struct platform_device, dev);
+-	struct aipu_priv *aipu = platform_get_drvdata(p_dev);
+-	struct aipu_partition *partition = aipu->partitions;
++	struct aipu_partition *partition = aipu_common_get_partition(dev, NULL);
++
++	if (unlikely(!partition))
++		return sysfs_emit(buf, "AIPU is not initialized.\n");
+ 
+ 	if (atomic_read(&partition->disable)) {
+ 		return snprintf(buf, MAX_CHAR_SYSFS,
+@@ -202,9 +219,10 @@ ssize_t aipu_common_disable_sysfs_store(struct device *dev, struct device_attrib
+ 					const char *buf, size_t count)
+ {
+ 	int do_disable = 0;
+-	struct platform_device *p_dev = container_of(dev, struct platform_device, dev);
+-	struct aipu_priv *aipu = platform_get_drvdata(p_dev);
+-	struct aipu_partition *partition = aipu->partitions;
++	struct aipu_partition *partition = aipu_common_get_partition(dev, NULL);
++
++	if (unlikely(!partition))
++		return -ENODEV;
+ 
+ 	if ((strncmp(buf, "1", 1) == 0))
+ 		do_disable = 1;
+@@ -236,11 +254,17 @@ struct device_attribute *aipu_common_create_attr(struct device *dev,
+ 	if (!*attr)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	sysfs_attr_init(&(*attr)->attr);
+ 	(*attr)->attr.name = name;
+ 	(*attr)->attr.mode = mode;
+ 	(*attr)->show = show;
+ 	(*attr)->store = store;
+-	device_create_file(dev, *attr);
++	/* l'original ignorait l'échec : device_remove_file() ultérieur invalide */
++	if (device_create_file(dev, *attr)) {
++		kfree(*attr);
++		*attr = NULL;
++		return ERR_PTR(-EIO);
++	}
+ 
+ 	return *attr;
+ }
+diff --git a/driver/armchina-npu/aipu_irq.c b/driver/armchina-npu/aipu_irq.c
+index 033c997..26bebb3 100755
+--- a/driver/armchina-npu/aipu_irq.c
++++ b/driver/armchina-npu/aipu_irq.c
+@@ -4,20 +4,39 @@
+ #include <linux/slab.h>
+ #include <linux/interrupt.h>
+ #include <linux/irqreturn.h>
++#include <linux/pm_runtime.h>
+ #include "aipu_irq.h"
+ #include "aipu_partition.h"
+ #include "aipu_priv.h"
+ 
++/*
++ * Moitié haute (contexte IRQ dur).
++ *
++ * Corrections :
++ *  - driver_data peut être NULL si une IRQ partagée arrive avant la fin de
++ *    la sonde (IRQF_SHARED|IRQF_PROBE_SHARED) : l'original le déréférençait ;
++ *  - si le périphérique est suspendu (PM runtime, domaines d'alimentation
++ *    coupés), toute lecture de registre provoque une SError sur arm64
++ *    (bus non horloge) : on ne touche pas au matériel et l'IRQ n'est pas
++ *    pour nous (IRQ_NONE), ce qui est exact pour une ligne partagée.
++ */
+ static irqreturn_t aipu_irq_handler_upper_half(int irq, void *dev_id)
+ {
+-	struct aipu_priv *aipu =(((struct device *)dev_id)->driver_data);
+-	struct aipu_partition *partition = aipu->partitions;
++	struct device *dev = dev_id;
++	struct aipu_priv *aipu = dev ? dev_get_drvdata(dev) : NULL;
++	struct aipu_partition *partition = NULL;
+ 
+-	if (partition && partition->ops && partition->ops->upper_half)
+-		return partition->ops->upper_half(partition);
++	if (unlikely(!aipu))
++		return IRQ_NONE;
+ 
+-	pr_info("unexpected interrupt enter before finish zhouyi's initialization.\n");
+-	return IRQ_NONE;
++	partition = READ_ONCE(aipu->partitions);
++	if (unlikely(!partition || !partition->ops || !partition->ops->upper_half))
++		return IRQ_NONE;
++
++	if (pm_runtime_suspended(dev))
++		return IRQ_NONE;
++
++	return partition->ops->upper_half(partition);
+ }
+ 
+ static void aipu_irq_handler_bottom_half(struct work_struct *work)
+@@ -25,11 +44,13 @@ static void aipu_irq_handler_bottom_half(struct work_struct *work)
+ 	struct aipu_irq_object *irq_obj = NULL;
+ 	struct aipu_partition *partition = NULL;
+ 
+-	if (work) {
+-		irq_obj = container_of(work, struct aipu_irq_object, work);
+-		partition = irq_obj->partition;
++	if (!work)
++		return;
++
++	irq_obj = container_of(work, struct aipu_irq_object, work);
++	partition = irq_obj->partition;
++	if (partition && partition->ops && partition->ops->bottom_half)
+ 		partition->ops->bottom_half(partition);
+-	}
+ }
+ 
+ /**
+@@ -53,22 +74,33 @@ struct aipu_irq_object *aipu_create_irq_object(struct device *dev, u32 irqnum, v
+ 	if (!irq_obj)
+ 		return NULL;
+ 
+-	irq_obj->aipu_wq = NULL;
+-	irq_obj->irqnum = 0;
+ 	irq_obj->dev = dev;
++	/*
++	 * partition doit être valide AVANT request_irq() : l'original ne
++	 * l'affectait qu'après, alors que la moitié basse pouvait déjà être
++	 * planifiée.
++	 */
++	irq_obj->partition = partition;
+ 
+-	irq_obj->aipu_wq = create_singlethread_workqueue(description);
++	/*
++	 * alloc_ordered_workqueue() remplace create_singlethread_workqueue()
++	 * (macro historique). WQ_MEM_RECLAIM : la complétion des jobs ne doit
++	 * pas dépendre de la création de kworkers sous pression mémoire.
++	 */
++	irq_obj->aipu_wq = alloc_ordered_workqueue("%s", WQ_MEM_RECLAIM, description);
+ 	if (!irq_obj->aipu_wq)
+ 		goto err_handle;
+ 
+ 	INIT_WORK(&irq_obj->work, aipu_irq_handler_bottom_half);
+ 
+-	/**
+-	 * Flag IRQF_ONESHOT is used when sharing interrupts with other devices using thread_irq.
+-	 * Remove it if you have no such a usage scenario.
++	/*
++	 * IRQF_ONESHOT retiré : il n'a de sens qu'avec un gestionnaire threadé.
++	 * Le noyau 7.0 émet WARN_ON_ONCE(IRQF_ONESHOT && !thread_fn) dans
++	 * __setup_irq() (trace d'avertissement à chaque chargement, et panique
++	 * si panic_on_warn=1).
+ 	 */
+ 	ret = request_irq(irqnum, aipu_irq_handler_upper_half,
+-			  IRQF_ONESHOT | IRQF_SHARED | IRQF_PROBE_SHARED,
++			  IRQF_SHARED | IRQF_PROBE_SHARED,
+ 			  description, irq_obj->dev);
+ 	if (ret) {
+ 		dev_err(dev, "request_irq failed: irqnum %u, ret %d", irqnum, ret);
+@@ -76,34 +108,39 @@ struct aipu_irq_object *aipu_create_irq_object(struct device *dev, u32 irqnum, v
+ 	}
+ 
+ 	irq_obj->irqnum = irqnum;
+-	irq_obj->partition = partition;
+-
+-	goto finish;
++	return irq_obj;
+ 
+ err_handle:
+ 	aipu_destroy_irq_object(irq_obj);
+-	irq_obj = NULL;
+-
+-finish:
+-	return irq_obj;
++	return NULL;
+ }
+ 
+ /**
+  * @aipu_destroy_irq_object() - destroy a created aipu_irq_object
+  * @irq_obj: interrupt object created in aipu_create_irq_object()
++ *
++ * Ordre corrigé : free_irq() D'ABORD (plus aucune moitié haute ne peut
++ * planifier de travail), PUIS annulation/destruction de la workqueue.
++ * L'original détruisait la workqueue avant free_irq() : une IRQ arrivant
++ * entre les deux faisait queue_work() sur une workqueue libérée.
+  */
+ void aipu_destroy_irq_object(struct aipu_irq_object *irq_obj)
+ {
+-	if (irq_obj) {
+-		if (irq_obj->aipu_wq) {
+-			flush_workqueue(irq_obj->aipu_wq);
+-			destroy_workqueue(irq_obj->aipu_wq);
+-			irq_obj->aipu_wq = NULL;
+-		}
+-		if (irq_obj->irqnum)
+-			free_irq(irq_obj->irqnum, irq_obj->dev);
+-		kfree(irq_obj);
++	if (!irq_obj)
++		return;
++
++	if (irq_obj->irqnum) {
++		free_irq(irq_obj->irqnum, irq_obj->dev);
++		irq_obj->irqnum = 0;
+ 	}
++
++	if (irq_obj->aipu_wq) {
++		cancel_work_sync(&irq_obj->work);
++		destroy_workqueue(irq_obj->aipu_wq);
++		irq_obj->aipu_wq = NULL;
++	}
++
++	kfree(irq_obj);
+ }
+ 
+ /**
+@@ -112,7 +149,7 @@ void aipu_destroy_irq_object(struct aipu_irq_object *irq_obj)
+  */
+ void aipu_irq_schedulework(struct aipu_irq_object *irq_obj)
+ {
+-	if (irq_obj)
++	if (irq_obj && irq_obj->aipu_wq)
+ 		queue_work(irq_obj->aipu_wq, &irq_obj->work);
+ }
+ 
+@@ -122,5 +159,6 @@ void aipu_irq_schedulework(struct aipu_irq_object *irq_obj)
+  */
+ void aipu_irq_flush_workqueue(struct aipu_irq_object *irq_obj)
+ {
+-	flush_workqueue(irq_obj->aipu_wq);
++	if (irq_obj && irq_obj->aipu_wq)
++		flush_workqueue(irq_obj->aipu_wq);
+ }
+diff --git a/driver/armchina-npu/aipu_job_manager.c b/driver/armchina-npu/aipu_job_manager.c
+index 94f9e8b..ec66f43 100755
+--- a/driver/armchina-npu/aipu_job_manager.c
++++ b/driver/armchina-npu/aipu_job_manager.c
+@@ -251,18 +251,28 @@ inline bool is_job_ok_for_core(struct aipu_partition *core, struct aipu_job_desc
+ 	return true;
+ }
+ 
++/*
++ * partition_id / core_id sont des __u32 venant de l'espace utilisateur.
++ * L'original les convertissait en int : 0x80000000 devenait négatif,
++ * passait le test "id >= partition_cnt" et servait ensuite d'indice
++ * (manager->partitions[id], manager->pools[id]) -> accès mémoire hors
++ * bornes déclenchable par tout utilisateur de /dev/aipu.
++ */
+ static bool is_user_job_valid(struct aipu_job_manager *manager, struct aipu_job_desc *user_job)
+ {
+-	int partition_id = user_job->partition_id;
+-	int core_id = user_job->core_id;
+-	int core_cnt = 0;
++	u32 partition_id = user_job->partition_id;
++	u32 core_id = user_job->core_id;
++	u32 core_cnt = 0;
+ 	struct aipu_partition *partition = NULL;
+ 	struct aipu_partition *core = NULL;
+ 
++	if (!manager->partitions || !manager->partition_cnt)
++		return false;
++
+ 	if (user_job->aipu_version >= AIPU_ISA_VERSION_ZHOUYI_V3_2) {
+ 		if (manager->version != user_job->aipu_version ||
+-		    partition_id > 1) {
+-			dev_err(manager->dev, "invalid version number (%d) or partition ID (%d)",
++		    partition_id > 1 || partition_id >= (u32)manager->partition_cnt) {
++			dev_err(manager->dev, "invalid version number (%d) or partition ID (%u)",
+ 				user_job->aipu_version, partition_id);
+ 			return false;
+ 		}
+@@ -273,8 +283,8 @@ static bool is_user_job_valid(struct aipu_job_manager *manager, struct aipu_job_
+ 	/* for v3: partition->clusters->cores arch */
+ 	if (user_job->aipu_version == AIPU_ISA_VERSION_ZHOUYI_V3) {
+ 		if (manager->version != AIPU_ISA_VERSION_ZHOUYI_V3 ||
+-		    partition_id >= manager->partition_cnt) {
+-			dev_err(manager->dev, "invalid version number (%d) or partition ID (%d)",
++		    partition_id >= (u32)manager->partition_cnt) {
++			dev_err(manager->dev, "invalid version number (%d) or partition ID (%u)",
+ 				user_job->aipu_version, partition_id);
+ 			return false;
+ 		}
+@@ -283,7 +293,7 @@ static bool is_user_job_valid(struct aipu_job_manager *manager, struct aipu_job_
+ 			partition = &manager->partitions[partition_id];
+ 			core_cnt = atomic_read(&partition->clusters[0].en_core_cnt);
+ 			if (core_id >= core_cnt) {
+-				dev_err(partition->dev, "invalid core ID (%d) >= enabled core count (%d)",
++				dev_err(partition->dev, "invalid core ID (%u) >= enabled core count (%u)",
+ 					core_id, core_cnt);
+ 				return false;
+ 			}
+@@ -298,7 +308,7 @@ static bool is_user_job_valid(struct aipu_job_manager *manager, struct aipu_job_
+ 	/* debugger deferred execution: reserve the specified core ID */
+ 	if (user_job->is_defer_run) {
+ 		if (core_id >= core_cnt) {
+-			dev_err(manager->dev, "invalid core ID (%d) >= core count (%d)",
++			dev_err(manager->dev, "invalid core ID (%u) >= core count (%u)",
+ 				core_id, core_cnt);
+ 			return false;
+ 		}
+@@ -347,7 +357,14 @@ static void reserve_core_for_job_no_lock(struct aipu_job_manager *manager, struc
+ 	sched_core = &manager->partitions[job->core_id];
+ 	manager->idle_bmap[job->core_id] = 0;
+ 	if (job->desc.enable_prof) {
+-		get_soc_ops(sched_core)->start_bw_profiling(sched_core->dev, get_soc(sched_core));
++		/*
++		 * enable_prof est contrôlé par l'utilisateur et la glue SKY1
++		 * ne fournit aucune opération de profilage (pointeurs NULL) :
++		 * l'original appelait un pointeur de fonction NULL -> oops.
++		 */
++		if (get_soc_ops(sched_core) && get_soc_ops(sched_core)->start_bw_profiling)
++			get_soc_ops(sched_core)->start_bw_profiling(sched_core->dev,
++								    get_soc(sched_core));
+ 		job->sched_time = ktime_get();
+ 	}
+ 
+@@ -435,15 +452,19 @@ static int schedule_v3_job_no_lock(struct aipu_job_manager *manager, struct aipu
+ {
+ 	int ret = 0;
+ 	int trigger_type = 0;
+-	int partition_id = job->desc.partition_id;
+-	struct aipu_partition *partition = &manager->partitions[partition_id];
+-	struct command_pool *pool = &manager->pools[partition_id];
++	u32 partition_id = job->desc.partition_id;
++	struct aipu_partition *partition = NULL;
++	struct command_pool *pool = NULL;
+ 	struct qos *qlist = NULL;
+ 	struct aipu_hold_tcb_buf *htbuf = NULL;
+ 
+-	if (!pool)
++	/* l'original testait &pools[id] (jamais NULL) au lieu de pools */
++	if (!manager->pools || partition_id >= (u32)manager->partition_cnt)
+ 		return -EINVAL;
+ 
++	partition = &manager->partitions[partition_id];
++	pool = &manager->pools[partition_id];
++
+ 	htbuf = aipu_mm_get_hold_htbuf(manager->mm, job->curr_hold_tcb);
+ 	if (!htbuf) {
+ 		dev_err(partition->dev, "get hold tcb buffer failed.");
+@@ -739,9 +760,10 @@ int init_aipu_job_manager(struct aipu_job_manager *manager, struct aipu_memory_m
+ 			devm_kzalloc(manager->dev,
+ 				     BITS_TO_LONGS(manager->sflag_id_num) * sizeof(long),
+ 				     GFP_KERNEL);
+-		bitmap_set(manager->sflag_id_bmap, 0, 1);
++		/* l'original appelait bitmap_set() avant le test NULL */
+ 		if (!manager->sflag_id_bmap)
+ 			return -ENOMEM;
++		bitmap_set(manager->sflag_id_bmap, 0, 1);
+ 	}
+ 
+ 	manager->is_init = 1;
+@@ -784,19 +806,38 @@ void deinit_aipu_job_manager(struct aipu_job_manager *manager)
+  * @partition_cnt: AIPU core count
+  * @partitions:    pointer to AIPU core struct array
+  */
+-void aipu_job_manager_set_partitions_info(struct aipu_job_manager *manager, int partition_cnt,
+-					  struct aipu_partition *partitions)
++int aipu_job_manager_set_partitions_info(struct aipu_job_manager *manager, int partition_cnt,
++					 struct aipu_partition *partitions)
+ {
+-	WARN_ON(!manager || !partition_cnt || !partitions);
+-	manager->partition_cnt = partition_cnt;
+-	manager->partitions = partitions;
++	struct command_pool *pools = NULL;
++	bool *idle_bmap = NULL;
++	int i = 0;
++
++	if (WARN_ON(!manager || partition_cnt <= 0 || !partitions))
++		return -EINVAL;
++
++	/* allocations vérifiées : l'original déréférençait sans contrôle */
+ 	if (manager->version >= AIPU_ISA_VERSION_ZHOUYI_V3) {
+-		manager->pools = devm_kzalloc(partitions[0].dev,
+-					      partition_cnt * sizeof(*manager->pools),
+-					      GFP_KERNEL);
++		pools = devm_kcalloc(partitions[0].dev, partition_cnt, sizeof(*pools),
++				     GFP_KERNEL);
++		if (!pools)
++			return -ENOMEM;
+ 	}
+-	manager->idle_bmap = kmalloc_array(partition_cnt, sizeof(bool), GFP_KERNEL);
+-	memset(manager->idle_bmap, 1, partition_cnt);
++
++	idle_bmap = kmalloc_array(partition_cnt, sizeof(*idle_bmap), GFP_KERNEL);
++	if (!idle_bmap) {
++		if (pools)
++			devm_kfree(partitions[0].dev, pools);
++		return -ENOMEM;
++	}
++	for (i = 0; i < partition_cnt; i++)
++		idle_bmap[i] = true;
++
++	manager->pools = pools;
++	manager->idle_bmap = idle_bmap;
++	manager->partitions = partitions;
++	manager->partition_cnt = partition_cnt;
++	return 0;
+ }
+ 
+ /**
+@@ -856,9 +897,14 @@ static void aipu_job_manager_real_time_printk(struct aipu_job_manager *manager,
+ 		}
+ 
+ 		buf = aipu_mm_get_va(manager->mm, manager->asid0_base + tcb->task.pprint);
++		/*
++		 * Tampon écrit par le firmware NPU : rien ne garantit le '\0'
++		 * final. Longueur bornée (l'original lisait jusqu'au premier zéro,
++		 * en contexte IRQ).
++		 */
+ 		if (buf)
+-			dev_info(partition->dev, "[real-time printk 0x%x] %s",
+-				 tcb->task.pprint, buf);
++			dev_info_ratelimited(partition->dev, "[real-time printk 0x%x] %.*s",
++					     tcb->task.pprint, 256, buf);
+ 		else
+ 			dev_err(partition->dev, "real time printk: no pbuf found (0x%x)\n",
+ 				tcb->task.pprint);
+@@ -1147,12 +1193,15 @@ void aipu_job_manager_irq_upper_half(struct aipu_partition *partition, int flag,
+ 				curr->state = AIPU_JOB_STATE_SUCCESS;
+ 
+ 			if (curr->desc.enable_prof) {
++				struct aipu_soc_operations *sops = get_soc_ops(partition);
++
+ 				curr->done_time = ktime_get();
+-				get_soc_ops(partition)->stop_bw_profiling(partition->dev,
+-									  get_soc(partition));
+-				get_soc_ops(partition)->read_profiling_reg(partition->dev,
+-									   get_soc(partition),
+-									   &curr->pdata);
++				/* même défaut que ci-dessus, mais ici en contexte IRQ dur */
++				if (sops && sops->stop_bw_profiling)
++					sops->stop_bw_profiling(partition->dev, get_soc(partition));
++				if (sops && sops->read_profiling_reg)
++					sops->read_profiling_reg(partition->dev, get_soc(partition),
++								 &curr->pdata);
+ 			}
+ 
+ 			if (atomic_read(&manager->tick_counter) && info)
+@@ -1172,6 +1221,8 @@ void aipu_job_manager_irq_upper_half(struct aipu_partition *partition, int flag,
+ 	}
+ 
+ 	/* handled == false means a job was invalidated before done */
++	if (!handled)
++		dev_dbg(partition->dev, "irq: no scheduled job matched (invalidated before done?)\n");
+ 
+ 	if (!atomic_read(&partition->disable)) {
+ 		list_for_each_entry(curr, &manager->scheduled_head->node, node) {
+@@ -1400,11 +1451,17 @@ int aipu_job_manager_cancel_jobs(struct aipu_job_manager *manager, struct file *
+ 	spin_lock_irqsave(&manager->lock, flags);
+ 	list_for_each_entry_safe(curr, next, &manager->scheduled_head->node, node) {
+ 		if (curr->filp == filp) {
+-			par = &manager->partitions[curr->core_id];
++			/* tableau dimensionné au 1er passage : ne jamais le dépasser */
++			if (job_index >= job_total)
++				break;
++			/* core_id vaut -1 pour les jobs V3 : ne pas l'utiliser en indice */
+ 			if (curr->desc.aipu_version < AIPU_ISA_VERSION_ZHOUYI_V3 &&
+-			    (curr->state == AIPU_JOB_STATE_DEFERRED ||
+-			     (curr->state == AIPU_JOB_STATE_RUNNING && par->ops->is_idle(par))))
+-				manager->idle_bmap[curr->core_id] = 1;
++			    curr->core_id >= 0 && curr->core_id < manager->partition_cnt) {
++				par = &manager->partitions[curr->core_id];
++				if (curr->state == AIPU_JOB_STATE_DEFERRED ||
++				    (curr->state == AIPU_JOB_STATE_RUNNING && par->ops->is_idle(par)))
++					manager->idle_bmap[curr->core_id] = 1;
++			}
+ 
+ 			if ((manager->version >= AIPU_ISA_VERSION_ZHOUYI_V3) &&
+ 				curr->state == AIPU_JOB_STATE_RUNNING)
+@@ -1429,10 +1486,11 @@ int aipu_job_manager_cancel_jobs(struct aipu_job_manager *manager, struct file *
+ 	if (!multi_process && abort_cmd_pool)
+ 		aipu_job_manager_abort_cmd_pool(manager);
+ 
++	job_total = job_index;	/* nombre réellement retiré de la liste */
+ 	mutex_lock(&manager->wq_lock);
+ 	for (job_index = 0; job_index < job_total; job_index++) {
+ 		delete_wait_node(&manager->wait_queue_head, delete_jobs[job_index]->thread_queue);
+-		kmem_cache_free(manager->job_cache, delete_jobs[job_index]);
++		destroy_aipu_job(manager, delete_jobs[job_index]);
+ 	}
+ 	delete_thread_wait_queue(manager->wait_queue_head, task_pid_nr(current), filp);
+ 	mutex_unlock(&manager->wq_lock);
+@@ -1498,6 +1556,14 @@ int aipu_job_manager_get_job_status(struct aipu_job_manager *manager,
+ 	if (unlikely(!manager || !job_status || job_status->max_cnt < 1))
+ 		return -EINVAL;
+ 
++	/*
++	 * max_cnt vient de l'utilisateur : sans borne, kcalloc(4G) déclenche
++	 * un avertissement de l'allocateur (panique si panic_on_warn). On
++	 * plafonne : l'UMD rappelle simplement l'ioctl s'il reste des jobs.
++	 */
++	if (job_status->max_cnt > AIPU_JOB_STATUS_MAX_CNT)
++		job_status->max_cnt = AIPU_JOB_STATUS_MAX_CNT;
++
+ 	status = kcalloc(job_status->max_cnt, sizeof(*status), GFP_KERNEL);
+ 	if (!status)
+ 		return -ENOMEM;
+@@ -1543,12 +1609,9 @@ int aipu_job_manager_get_job_status(struct aipu_job_manager *manager,
+ 	spin_unlock_irqrestore(&manager->lock, flags);
+ 
+ #if AIPU_CONFIG_ENABLE_INTR_PROFILING
+-	spin_unlock_irqrestore(&manager->lock, flags);
+-
++	/* l'original déverrouillait deux fois puis reprenait le verrou */
+ 	for (poll_iter = 0; poll_iter < job_status->poll_cnt; poll_iter++)
+ 		aipu_job_manager_dump_pdata(manager, done_jobs[poll_iter]);
+-
+-	spin_lock_irqsave(&manager->lock, flags);
+ #endif
+ 
+ 	mutex_lock(&manager->wq_lock);
+@@ -1558,8 +1621,11 @@ int aipu_job_manager_get_job_status(struct aipu_job_manager *manager,
+ 	}
+ 	mutex_unlock(&manager->wq_lock);
+ 
+-	ret = copy_to_user((struct job_status_desc __user *)job_status->status, status,
+-			   job_status->poll_cnt * sizeof(*status));
++	/* copy_to_user() renvoie un nombre d'octets, pas un code d'erreur */
++	if (job_status->poll_cnt &&
++	    copy_to_user((struct aipu_job_status_desc __user *)job_status->status, status,
++			 job_status->poll_cnt * sizeof(*status)))
++		ret = -EFAULT;
+ 
+ 	kfree(status);
+ 	kfree(done_jobs);
+@@ -1583,8 +1649,9 @@ bool aipu_job_manager_has_end_job(struct aipu_job_manager *manager, struct file
+ 	struct aipu_thread_wait_queue *wq = NULL;
+ 	unsigned long flags;
+ 
++	/* fonction booléenne : l'original renvoyait -EINVAL, c.-à-d. "vrai" */
+ 	if (unlikely(!manager || !filp))
+-		return -EINVAL;
++		return false;
+ 
+ 	mutex_lock(&manager->wq_lock);
+ 	list_for_each_entry(wq, &manager->wait_queue_head->node, node) {
+@@ -1638,22 +1705,29 @@ int aipu_job_manager_get_running_job_thread(struct aipu_job_manager *manager,
+ 	unsigned long flags;
+ 	struct aipu_job *curr = NULL;
+ 	unsigned int core_i = 0;
+-	struct aipu_partition partition;
++	unsigned int max_i = 0;
+ 
+-	if (!manager || !query)
++	if (!manager || !query || !manager->partitions)
+ 		return -EINVAL;
+ 
+ 	if (manager->version < AIPU_ISA_VERSION_ZHOUYI_V3)
+ 		return 0;
+-	partition = manager->partitions[0];
++
++	/*
++	 * L'original copiait toute la struct aipu_partition sur la pile et
++	 * testait la borne APRÈS l'écriture (core_cnt + 1 entrées écrites,
++	 * sans tenir compte de la taille de thread_id[]).
++	 */
++	max_i = min_t(unsigned int, manager->partitions[0].clusters[0].core_cnt,
++		      ARRAY_SIZE(query->thread_id));
++	memset(query->thread_id, 0, sizeof(query->thread_id));
++
+ 	spin_lock_irqsave(&manager->lock, flags);
+ 	list_for_each_entry(curr, &manager->scheduled_head->node, node) {
+-		if (curr->state == AIPU_JOB_STATE_RUNNING) {
+-			query->thread_id[core_i] = curr->uthread_id;
+-			core_i++;
+-			if (core_i > partition.clusters[0].core_cnt)
+-				break;
+-		}
++		if (core_i >= max_i)
++			break;
++		if (curr->state == AIPU_JOB_STATE_RUNNING)
++			query->thread_id[core_i++] = curr->uthread_id;
+ 	}
+ 	spin_unlock_irqrestore(&manager->lock, flags);
+ 	return 0;
+@@ -1696,9 +1770,10 @@ int aipu_job_manager_config_clusters(struct aipu_job_manager *manager,
+ 	struct aipu_partition *partition = NULL;
+ 	int idx = 0;
+ 	u32 en_count = 0;
++	u32 en_total = 0;
+ 	u32 core_cnt = 0;
+ 
+-	if (!manager || !cfg)
++	if (!manager || !cfg || !manager->partitions)
+ 		return -EINVAL;
+ 
+ 	if (manager->version < AIPU_ISA_VERSION_ZHOUYI_V3)
+@@ -1728,9 +1803,11 @@ int aipu_job_manager_config_clusters(struct aipu_job_manager *manager,
+ 		}
+ 		partition->ops->enable_core_cnt(partition, idx, en_count);
+ 		aipu_job_manager_destroy_command_pool_no_lock(manager, partition, true);
++		en_total += en_count;
+ 	}
+ 
+-	atomic_set(&manager->is_suspend, !en_count);
++	/* l'original ne regardait que le DERNIER cluster */
++	atomic_set(&manager->is_suspend, !en_total);
+ 
+ unlock:
+ 	spin_unlock_irqrestore(&manager->lock, flags);
+@@ -1756,11 +1833,20 @@ int aipu_job_manager_suspend(struct aipu_job_manager *manager)
+ int aipu_job_manager_resume(struct aipu_job_manager *manager)
+ {
+ 	struct aipu_config_clusters cfg;
++	int idx = 0;
+ 
+-	if (!manager)
++	if (!manager || !manager->partitions)
+ 		return -EINVAL;
+ 
+-	cfg.clusters[0].en_core_cnt = manager->partitions[0].clusters[0].core_cnt;
++	/*
++	 * L'original n'initialisait que clusters[0] : sur un NPU à plusieurs
++	 * clusters, des valeurs de pile aléatoires faisaient échouer
++	 * config_clusters() (-EINVAL) et le NPU ne revenait jamais de veille.
++	 */
++	memset(&cfg, 0, sizeof(cfg));
++	for (idx = 0; idx < manager->partitions[0].cluster_cnt &&
++	     idx < ARRAY_SIZE(cfg.clusters); idx++)
++		cfg.clusters[idx].en_core_cnt = manager->partitions[0].clusters[idx].core_cnt;
+ 
+ 	if (manager->version >= AIPU_ISA_VERSION_ZHOUYI_V3)
+ 		return aipu_job_manager_config_clusters(manager, &cfg);
+@@ -1828,8 +1914,9 @@ int aipu_job_manager_free_group_id(struct aipu_job_manager *manager,
+ 	if (!manager || !desc || !manager->group_id_bmap)
+ 		return -EINVAL;
+ 
+-	if (desc->first_id >= manager->group_id_num ||
+-	    (desc->first_id + desc->size) >= manager->group_id_num)
++	/* calcul en u32 : first_id + size (u16) ne peut plus déborder */
++	if (!desc->size || desc->first_id >= manager->group_id_num ||
++	    (u32)desc->first_id + desc->size >= manager->group_id_num)
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&manager->id_lock);
+@@ -1873,8 +1960,8 @@ int aipu_job_manager_free_sflag_id(struct aipu_job_manager *manager,
+ 	if (!manager || !desc || !manager->sflag_id_bmap)
+ 		return -EINVAL;
+ 
+-	if (desc->first_id >= manager->sflag_id_num ||
+-	    (desc->first_id + desc->size) >= manager->sflag_id_num)
++	if (!desc->size || desc->first_id >= manager->sflag_id_num ||
++	    (u32)desc->first_id + desc->size >= manager->sflag_id_num)
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&manager->id_lock);
+diff --git a/driver/armchina-npu/aipu_job_manager.h b/driver/armchina-npu/aipu_job_manager.h
+index 4b36c50..8331b45 100755
+--- a/driver/armchina-npu/aipu_job_manager.h
++++ b/driver/armchina-npu/aipu_job_manager.h
+@@ -14,6 +14,8 @@
+ #include "aipu_mm.h"
+ 
+ #define AIPU_EXEC_ID (0x208ULL)
++/* nombre maximal de statuts renvoyés par AIPU_IOCTL_QUERY_STATUS */
++#define AIPU_JOB_STATUS_MAX_CNT 1024
+ enum aipu_state_kern {
+ 	AIPU_JOB_STATE_IDLE,
+ 	AIPU_JOB_STATE_PENDING,
+@@ -212,8 +214,8 @@ struct aipu_job_manager {
+ int init_aipu_job_manager(struct aipu_job_manager *manager, struct aipu_memory_manager *mm,
+ 			  void *priv);
+ void deinit_aipu_job_manager(struct aipu_job_manager *manager);
+-void aipu_job_manager_set_partitions_info(struct aipu_job_manager *manager, int partition_cnt,
+-					  struct aipu_partition *partitions);
++int aipu_job_manager_set_partitions_info(struct aipu_job_manager *manager, int partition_cnt,
++					 struct aipu_partition *partitions);
+ int aipu_job_manager_scheduler(struct aipu_job_manager *manager, struct aipu_job_desc *user_job,
+ 			       struct file *filp);
+ void aipu_job_manager_irq_upper_half(struct aipu_partition *core, int exception_flag,
+diff --git a/driver/armchina-npu/aipu_mm.c b/driver/armchina-npu/aipu_mm.c
+index 90a4e52..7de2ce4 100755
+--- a/driver/armchina-npu/aipu_mm.c
++++ b/driver/armchina-npu/aipu_mm.c
+@@ -29,20 +29,49 @@
+ #define IOVA_FREE  false
+ #define IOVA_ALLOC true
+ 
+-enum iommu_dma_cookie_type {
+-	IOMMU_DMA_IOVA_COOKIE,
+-	IOMMU_DMA_MSI_COOKIE,
+-};
++/*
++ * Ordre maximal des allocations de pages (borne incluse).
++ * - noyau >= 6.8 : MAX_PAGE_ORDER (inclusif) ;
++ * - 6.4 .. 6.7   : MAX_ORDER est devenu inclusif ;
++ * - < 6.4        : MAX_ORDER était exclusif.
++ * Le noyau 7.0 d'Ubuntu 26.04 ne définit plus MAX_ORDER (erreur de build).
++ */
++#if defined(MAX_PAGE_ORDER)
++#define AIPU_MAX_PAGE_ORDER MAX_PAGE_ORDER
++#elif KERNEL_VERSION(6, 4, 0) <= LINUX_VERSION_CODE
++#define AIPU_MAX_PAGE_ORDER MAX_ORDER
++#else
++#define AIPU_MAX_PAGE_ORDER (MAX_ORDER - 1)
++#endif
+ 
+-struct iommu_dma_cookie {
+-	enum iommu_dma_cookie_type	type;
+-	union {
+-		struct iova_domain	iovad;
+-		dma_addr_t		msi_iova;
+-	};
+-	struct list_head		msi_page_list;
+-	struct iommu_domain		*fq_domain;
+-};
++/*
++ * Accès au domaine IOVA du DMA-API de l'IOMMU.
++ *
++ * struct iommu_dma_cookie est PRIVÉE à drivers/iommu/dma-iommu.c. Le code
++ * d'origine en recopiait une version 5.x commençant par un champ "type" :
++ * depuis 6.15 ce champ a disparu (le type est dans domain->cookie_type) et
++ * &cookie->iovad pointait 8 octets trop loin -> reserve_iova() sur des
++ * données arbitraires -> oops au chargement (d'où AIPU_SKIP_IOVA_RESERVE).
++ *
++ * Choix d'architecture : ne plus recopier la structure. Sur >= 6.15 on
++ * vérifie domain->cookie_type, et l'on s'appuie sur le seul invariant
++ * stable de dma-iommu : "iovad" est le PREMIER membre du cookie IOVA.
++ * Pour les noyaux plus anciens (sans cookie_type) on renonce à la
++ * réservation : c'est une optimisation, pas une nécessité fonctionnelle.
++ */
++static struct iova_domain *aipu_mm_dma_iovad(struct iommu_domain *domain)
++{
++	if (!domain || !(domain->type & __IOMMU_DOMAIN_DMA_API))
++		return NULL;
++
++#if KERNEL_VERSION(6, 15, 0) <= LINUX_VERSION_CODE
++	if (domain->cookie_type != IOMMU_COOKIE_DMA_IOVA || !domain->iova_cookie)
++		return NULL;
++	return (struct iova_domain *)domain->iova_cookie;
++#else
++	return NULL;
++#endif
++}
+ 
+ struct exporter_dma_buf {
+ 	void *vaddr;
+@@ -128,6 +157,9 @@ int aipu_mm_hold_tcb_buf_alloc(struct aipu_memory_manager *mm, struct aipu_job *
+ 		0xff, 0x7f, 0x0c, 0x40
+ 	};
+ 
++	if (!htbuf_head || !mm->hold_tbuf_cache)
++		return -ENODEV;
++
+ 	// find idle hold tcb buffer
+ 	spin_lock_irqsave(&mm->shlock, flags);
+ 	list_for_each_entry(htbuf, &htbuf_head->node, node) {
+@@ -270,10 +302,23 @@ int aipu_mm_hold_tcb_buf_alloc(struct aipu_memory_manager *mm, struct aipu_job *
+ 	return ret;
+ 
+ VA_FAIL:
++	/*
++	 * L'original libérait htbuf alors qu'il était encore chaîné dans
++	 * htbuf_head->node (list_add plus haut) -> corruption de liste /
++	 * use-after-free au parcours suivant. Il laissait aussi un tampon
++	 * réutilisé bloqué à l'état LINKING pour toujours.
++	 */
+ 	if (malloc_flag == 1) {
+-		aipu_mm_free(mm, &buf.desc, NULL, true);
++		spin_lock_irqsave(&mm->shlock, flags);
++		list_del(&htbuf->node);
+ 		htbuf_head->nums--;
++		spin_unlock_irqrestore(&mm->shlock, flags);
++		aipu_mm_free(mm, &buf.desc, NULL, true);
+ 		kmem_cache_free(mm->hold_tbuf_cache, htbuf);
++	} else {
++		spin_lock_irqsave(&mm->shlock, flags);
++		htbuf->status = AIPU_MEM_HOLD_TYPE_IDLE;
++		spin_unlock_irqrestore(&mm->shlock, flags);
+ 	}
+ 	return ret;
+ MALLOC_TCB_FAIL:
+@@ -282,7 +327,7 @@ CACHE_FAIL:
+ 	return ret;
+ }
+ 
+-void aipu_mm_hold_tcb_buf_free(struct aipu_memory_manager *mm)
++static void aipu_mm_hold_tcb_buf_free(struct aipu_memory_manager *mm)
+ {
+ 	struct aipu_hold_tcb_buf *htbuf_head = mm->hold_tcb_head;
+ 	struct aipu_hold_tcb_buf *htbuf = NULL;
+@@ -369,23 +414,73 @@ static void destroy_tcb_buf(struct aipu_memory_manager *mm, struct aipu_tcb_buf
+ 	}
+ }
+ 
++/*
++ * Verrouillage de la liste des régions (mm->mem.head->list)
++ * ---------------------------------------------------------
++ * Le code d'origine protégeait cette liste par mm->lock (mutex) mais la
++ * parcourait aussi depuis l'IRQ (printf temps réel -> aipu_mm_get_tcb()) et
++ * sous spinlock (aipu_mm_set_tcb_tail(), aipu_mm_pin_tcb()) :
++ *   - mutex_lock() en contexte atomique -> "BUG: sleeping function called
++ *     from invalid context" ;
++ *   - parcours sans verrou pendant un list_del() concurrent -> use-after-free.
++ *
++ * Invariant retenu :
++ *   - ÉCRIVAINS (ajout/retrait d'une région) : mm->lock (mutex) ET
++ *     reg_list_lock en écriture (irqsave) ;
++ *   - LECTEURS dormants : mm->lock suffit ;
++ *   - LECTEURS atomiques : reg_list_lock en lecture (irqsave).
++ * Ordre des verrous : mm->lock -> reg_list_lock -> slock/shlock.
++ * Jamais reg_list_lock pris APRÈS slock (risque d'interblocage avec un
++ * écrivain en attente sur une qrwlock équitable).
++ */
++static void aipu_mm_reg_list_add(struct aipu_memory_manager *mm,
++				 struct aipu_mem_region_obj *obj)
++{
++	unsigned long flags;
++
++	write_lock_irqsave(&mm->reg_list_lock, flags);
++	list_add(&obj->list, &mm->mem.head->list);
++	write_unlock_irqrestore(&mm->reg_list_lock, flags);
++}
++
++static void aipu_mm_reg_list_del(struct aipu_memory_manager *mm,
++				 struct aipu_mem_region_obj *obj)
++{
++	unsigned long flags;
++
++	write_lock_irqsave(&mm->reg_list_lock, flags);
++	list_del_init(&obj->list);
++	write_unlock_irqrestore(&mm->reg_list_lock, flags);
++}
++
++/* Appelant : mm->lock OU reg_list_lock (lecture) tenu. */
+ static struct aipu_mem_region *aipu_mm_find_region_no_lock(struct aipu_memory_manager *mm,
+ 							   u64 iova, char *log_str)
+ {
+ 	struct aipu_mem_region *reg = NULL;
+ 	struct aipu_mem_region_obj *obj = NULL;
+ 
++	if (!mm->mem.head)
++		return NULL;
++
+ 	list_for_each_entry(obj, &mm->mem.head->list, list) {
+ 		reg = obj->reg;
+ 		if (reg && iova >= reg->base_iova && (iova - reg->base_iova < reg->bytes))
+ 			return reg;
+ 	}
+ 
+-	dev_err(mm->dev, "[%s] region not found: invalid address 0x%llx",
+-		log_str ? log_str : "find_reg", iova);
++	/* adresse fournie par l'espace utilisateur : éviter l'inondation du log */
++	dev_err_ratelimited(mm->dev, "[%s] region not found: invalid address 0x%llx",
++			    log_str ? log_str : "find_reg", iova);
+ 	return NULL;
+ }
+ 
++/*
++ * Version utilisable en contexte dormant SANS conserver le verrou.
++ * Le pointeur retourné n'est sûr que tant que la région n'est pas libérée :
++ * réservé aux régions internes (TCB "hold") dont le cycle de vie est piloté
++ * par le pilote lui-même. Les chemins ioctl utilisent mm->lock de bout en bout.
++ */
+ static struct aipu_mem_region *aipu_mm_find_region(struct aipu_memory_manager *mm,
+ 						   u64 iova, char *log_str)
+ {
+@@ -617,9 +712,15 @@ static void aipu_mm_destroy_region_object(struct aipu_memory_manager *mm,
+ 					  struct aipu_mem_region_obj *obj)
+ {
+ 	if (obj) {
++		/*
++		 * Retirer l'objet de la liste AVANT de libérer la région : un
++		 * lecteur atomique (IRQ) ne doit jamais voir une région libérée.
++		 * L'original libérait d'abord, puis faisait list_del().
++		 */
++		if (!list_empty(&obj->list))
++			aipu_mm_reg_list_del(mm, obj);
+ 		aipu_mm_destroy_region(mm, obj->reg);
+ 		obj->reg = NULL;
+-		list_del(&obj->list);
+ 		kmem_cache_free(mm->obj_cache, obj);
+ 	}
+ }
+@@ -660,7 +761,7 @@ static int aipu_mm_alloc_in_region_no_lock(struct aipu_memory_manager *mm,
+ 	unsigned long alloc_nr = 0;
+ 	struct aipu_tcb_buf *tbuf = NULL;
+ 	u64 dev_pa = 0;
+-	u32 dev_size = 0;
++	u64 dev_size = 0;
+ 
+ 	/* this allocator is called in both reserved & smmu cases */
+ 
+@@ -801,41 +902,59 @@ static int aipu_mm_free_in_region(struct aipu_memory_manager *mm, struct aipu_bu
+ 	return 0;
+ }
+ 
+-static void aipu_mm_free_filp_in_region(struct aipu_memory_manager *mm,
+-					struct aipu_mem_region *reg, struct file *filp)
++/*
++ * Libère toutes les allocations d'un fichier dans une région réservée.
++ * Appelant : mm->lock tenu (l'original prenait le verrou ici, mais la boucle
++ * appelante parcourait la liste des régions sans verrou).
++ *
++ * L'original lisait reg->pages[i]->contiguous_alloc_len AVANT de tester
++ * reg->pages[i] (NULL -> oops), et une longueur nulle faisait boucler
++ * find_next_bit() indéfiniment sur le même bit.
++ */
++static void aipu_mm_free_filp_in_region_no_lock(struct aipu_memory_manager *mm,
++						struct aipu_mem_region *reg,
++						struct file *filp)
+ {
+ 	unsigned long i = 0;
+ 	unsigned long offset = 0;
++	unsigned long len = 0;
++	struct aipu_virt_page *page = NULL;
+ 	struct aipu_tcb_buf *tbuf = NULL;
+ 
+-	if (!mm || !reg || !reg->bitmap || !filp)
++	if (!mm || !reg || !reg->bitmap || !reg->pages || !filp)
+ 		return;
+ 
+-	mutex_lock(&mm->lock);
+-	while ((i = find_next_bit(reg->bitmap, reg->count, offset)) != reg->count) {
+-		offset = i + reg->pages[i]->contiguous_alloc_len;
+-		if (reg->pages[i] && reg->pages[i]->filp == filp) {
+-			reg->pages[i]->locked = false;
+-			tbuf = reg->pages[i]->tcb;
+-			if (tbuf && (tbuf->dep_job_id || tbuf->pinned))
+-				continue;
++	while ((i = find_next_bit(reg->bitmap, reg->count, offset)) < reg->count) {
++		page = reg->pages[i];
++		len = page ? min(page->contiguous_alloc_len, reg->count - i) : 0;
++		/* progression garantie même sur un état incohérent */
++		offset = i + (len ? len : 1);
+ 
+-			/* do free */
+-			bitmap_clear(reg->bitmap, i, reg->pages[i]->contiguous_alloc_len);
+-			memset(reg->pages[i], 0, sizeof(struct aipu_virt_page));
+-			destroy_tcb_buf(mm, tbuf);
+-		}
++		if (!page || page->filp != filp || !len)
++			continue;
++
++		page->locked = false;
++		tbuf = page->tcb;
++		if (tbuf && (tbuf->dep_job_id || tbuf->pinned))
++			continue;	/* libération différée (job en cours) */
++
++		/* do free */
++		bitmap_clear(reg->bitmap, i, len);
++		memset(page, 0, sizeof(*page));
++		destroy_tcb_buf(mm, tbuf);
+ 	}
+-	mutex_unlock(&mm->lock);
+ }
+ 
+ static ssize_t aipu_gm_policy_sysfs_show(struct device *dev, struct device_attribute *attr,
+ 					 char *buf)
+ {
+-	struct platform_device *p_dev = container_of(dev, struct platform_device, dev);
+-	struct aipu_priv *aipu = platform_get_drvdata(p_dev);
+-	struct aipu_partition *partition = aipu->partitions;
+-	struct aipu_memory_manager *mm = &partition->priv->mm;
++	/* mm est embarqué dans aipu_priv : inutile (et dangereux) de passer
++	 * par aipu->partitions, NULL tant que la sonde n'est pas finie */
++	struct aipu_priv *aipu = dev_get_drvdata(dev);
++	struct aipu_memory_manager *mm = aipu ? &aipu->mm : NULL;
++
++	if (!mm)
++		return -ENODEV;
+ 
+ 	if (mm->gm_policy == AIPU_GM_POLICY_SHARED) {
+ 		return snprintf(buf, 128, "[%d] AIPU GM is shared by tasks of all QoS level.\n",
+@@ -853,10 +972,13 @@ static ssize_t aipu_gm_policy_sysfs_show(struct device *dev, struct device_attri
+ static ssize_t aipu_gm_policy_sysfs_store(struct device *dev, struct device_attribute *attr,
+ 					  const char *buf, size_t count)
+ {
+-	struct platform_device *p_dev = container_of(dev, struct platform_device, dev);
+-	struct aipu_priv *aipu = platform_get_drvdata(p_dev);
+-	struct aipu_partition *partition = aipu->partitions;
+-	struct aipu_memory_manager *mm = &partition->priv->mm;
++	/* mm est embarqué dans aipu_priv : inutile (et dangereux) de passer
++	 * par aipu->partitions, NULL tant que la sonde n'est pas finie */
++	struct aipu_priv *aipu = dev_get_drvdata(dev);
++	struct aipu_memory_manager *mm = aipu ? &aipu->mm : NULL;
++
++	if (!mm)
++		return -ENODEV;
+ 
+ 	mutex_lock(&mm->lock);
+ 	if ((strncmp(buf, "0", 1) == 0))
+@@ -877,6 +999,12 @@ static void add_region_list(struct aipu_memory_manager *mm, int asid,
+ {
+ 	struct aipu_mem_region_obj *obj = kmem_cache_zalloc(mm->obj_cache, GFP_KERNEL);
+ 
++	/* l'original déréférençait obj sans contrôle (oops sous pression mémoire) */
++	if (!obj) {
++		dev_err(mm->dev, "add region to asid %d list: out of memory\n", asid);
++		return;
++	}
++
+ 	obj->reg = reg;
+ 	INIT_LIST_HEAD(&obj->list);
+ 
+@@ -884,28 +1012,67 @@ static void add_region_list(struct aipu_memory_manager *mm, int asid,
+ 	mm->ase[asid].cnt++;
+ }
+ 
++/*
++ * Réserve (flag == IOVA_ALLOC) ou libère (IOVA_FREE) les fenêtres IOVA que
++ * le NPU ne doit jamais utiliser : le dernier 1 Go (512 Mo en V3_2) de
++ * chaque tranche de 4 Go sous la limite DMA du bus (32 Go -> 8 fenêtres).
++ *
++ * Corrections par rapport au code d'origine :
++ *  - plus de copie de struct iommu_dma_cookie (cf. aipu_mm_dma_iovad()) ;
++ *  - reserve_iova() peut échouer (NULL) : l'ancien code appelait alors
++ *    __free_iova(iovad, NULL) -> oops ;
++ *  - la libération re-réservait la plage pour retrouver le struct iova :
++ *    on mémorise désormais les struct iova obtenues (never_map_iova[]),
++ *    ce qui rend la libération idempotente (deinit peut être rappelé) ;
++ *  - la boucle "while (bus_dma_limit > 0)" sur un u64 bouclait à l'infini
++ *    si la limite n'était pas multiple de 4 Go ;
++ *  - les PFN sont calculés avec la granule réelle du domaine (iova_shift)
++ *    et non PAGE_SHIFT (noyau 64K-pages / IOMMU 4K).
++ */
+ static int aipu_mm_reserved_iova_for_never_map(struct aipu_memory_manager *mm, bool flag)
+ {
+-	struct iommu_domain *iommu_domain = NULL;
+-	struct iommu_dma_cookie *cookie = NULL;
+ 	struct iova_domain *iovad = NULL;
+-	u64 bus_dma_limit;
+-	unsigned long lo, hi;
+-	struct iova *iova;
+-	unsigned long iova_start;
+-	unsigned long  iova_len = SZ_1G;
++	u64 bus_dma_limit = 0;
++	u64 iova_len = SZ_1G;
++	u64 iova_start = 0;
++	unsigned long shift = 0;
++	struct iova *iova = NULL;
++	int i = 0;
+ 
+ 	if (!mm)
+ 		return -EINVAL;
+ 
+-	iommu_domain = mm->iommu_domain;
++#ifdef AIPU_SKIP_IOVA_RESERVE
++	/*
++	 * Option de build AIPU_SKIP_IOVA_RESERVE=y (npu.mk / dkms.conf) : elle
++	 * était documentée mais n'avait aucun effet dans le code. Elle force
++	 * désormais le repli sûr (limite DMA 3 Go, sous la 1re fenêtre interdite).
++	 */
++	if (flag == IOVA_ALLOC)
++		return -EOPNOTSUPP;
++#endif
++
++	if (flag == IOVA_FREE) {
++		for (i = 0; i < mm->never_map_cnt; i++) {
++			if (mm->never_map_iova[i] && mm->never_map_iovad)
++				__free_iova(mm->never_map_iovad, mm->never_map_iova[i]);
++			mm->never_map_iova[i] = NULL;
++		}
++		mm->never_map_cnt = 0;
++		mm->never_map_iovad = NULL;
++		return 0;
++	}
++
+ 	if (mm->version == AIPU_ISA_VERSION_ZHOUYI_V3_2) {
+ 		iova_len = SZ_512M;
+-
+ 		iovad = &mm->iova_domain;
+ 	} else {
+-	cookie = iommu_domain->iova_cookie;
+-	iovad = &cookie->iovad;
++		iovad = aipu_mm_dma_iovad(mm->iommu_domain);
++	}
++
++	if (!iovad) {
++		dev_info(mm->dev, "no DMA-API IOVA domain (identity/passthrough?): skip never-map reservation\n");
++		return -ENODEV;
+ 	}
+ 
+ #if (KERNEL_VERSION(5, 5, 0) <= LINUX_VERSION_CODE)
+@@ -914,17 +1081,27 @@ static int aipu_mm_reserved_iova_for_never_map(struct aipu_memory_manager *mm, b
+ 	bus_dma_limit = mm->dev->bus_dma_mask;
+ #endif
+ 	if (bus_dma_limit == 0xc0000000 || bus_dma_limit == 0xe0000000)
+-		bus_dma_limit = 0x100000000;
++		bus_dma_limit = 0x100000000ULL;
+ 
+-	do {
++	/* aligner sur 4 Go : garantit la terminaison de la boucle */
++	bus_dma_limit = ALIGN_DOWN(bus_dma_limit, SZ_4G);
++	shift = iova_shift(iovad);
++
++	mm->never_map_iovad = iovad;
++	mm->never_map_cnt = 0;
++	while (bus_dma_limit >= SZ_4G && mm->never_map_cnt < AIPU_MM_NEVER_MAP_MAX) {
+ 		iova_start = bus_dma_limit - iova_len;
+-		lo = iova_start >> PAGE_SHIFT;
+-		hi = (iova_start + iova_len) >> PAGE_SHIFT;
+-		iova = reserve_iova(iovad, lo, hi - 1);
+-		if (!flag)
+-			__free_iova(iovad, iova);
+-		bus_dma_limit -= 0x100000000;
+-	} while (bus_dma_limit > 0);
++		iova = reserve_iova(iovad, iova_start >> shift,
++				    ((iova_start + iova_len) >> shift) - 1);
++		if (!iova) {
++			dev_err(mm->dev, "reserve never-map iova [0x%llx, +0x%llx) failed\n",
++				iova_start, iova_len);
++			aipu_mm_reserved_iova_for_never_map(mm, IOVA_FREE);
++			return -ENOMEM;
++		}
++		mm->never_map_iova[mm->never_map_cnt++] = iova;
++		bus_dma_limit -= SZ_4G;
++	}
+ 
+ 	return 0;
+ }
+@@ -966,7 +1143,7 @@ static int aipu_mm_add_iova_region(struct aipu_memory_manager *mm)
+ 		obj = aipu_mm_create_region_object(mm, AIPU_MEM_REGION_TYPE_MEMORY,
+ 						   iova_region_size, 0, asid_idx, NULL, true);
+ 		if (!obj) {
+-			dev_err(mm->dev, "create iova region failed (ret = %ld)", PTR_ERR(reg));
++			dev_err(mm->dev, "create iova region failed: size 0x%lx\n", iova_region_size);
+ 			mm->dma_mask = 32;
+ #if (KERNEL_VERSION(5, 5, 0) <= LINUX_VERSION_CODE)
+ 			mm->dev->bus_dma_limit = 0xc0000000;
+@@ -978,7 +1155,7 @@ static int aipu_mm_add_iova_region(struct aipu_memory_manager *mm)
+ 
+ 		reg = obj->reg;
+ 
+-		list_add(&obj->list, &mm->mem.head->list);
++		aipu_mm_reg_list_add(mm, obj);
+ 		if (mm->version > AIPU_ISA_VERSION_ZHOUYI_V1)
+ 			add_region_list(mm, asid_idx, reg);
+ 		else
+@@ -1022,23 +1199,27 @@ static int aipu_mm_add_reserved_regions(struct aipu_memory_manager *mm)
+ 			type = AIPU_MEM_REGION_TYPE_DTCM;
+ 		} else {
+ 			dev_err(mm->dev, "invalid memory region name: %s\n", np->name);
++			of_node_put(np);	/* fuite de référence dans l'original */
+ 			continue;
+ 		}
+ 
+ 		/* bypass mapping SoC SRAM if CPU cannot access it */
+ 		if (type == AIPU_MEM_REGION_TYPE_SRAM && !AIPU_CONFIG_HOST_MAP_SRAM) {
+ 			dev_info(mm->dev, "dts: bypass this sram region (cpu cannot access it)\n");
++			of_node_put(np);
+ 			continue;
+ 		}
+ 
+ 		if (type == AIPU_MEM_REGION_TYPE_DTCM && dtcm_cnt == mm->dtcm_max_cnt) {
+ 			dev_err(mm->dev, "dts: bypass this dtcm region for the max_cnt limit\n");
++			of_node_put(np);
+ 			continue;
+ 		}
+ 
+ 		if (type == AIPU_MEM_REGION_TYPE_DTCM &&
+ 		    mm->version == AIPU_ISA_VERSION_ZHOUYI_V1) {
+ 			dev_err(mm->dev, "dts: bypass because v1 does not support dtcm\n");
++			of_node_put(np);
+ 			continue;
+ 		}
+ 
+@@ -1061,12 +1242,13 @@ static int aipu_mm_add_reserved_regions(struct aipu_memory_manager *mm)
+ 
+ 		obj = aipu_mm_create_region_object(mm, type, size, offset, idx, NULL, true);
+ 		if (!obj) {
+-			dev_err(mm->dev, "create new region failed (ret = %ld)", PTR_ERR(reg));
++			dev_err(mm->dev, "create new region failed: idx %d\n", idx);
++			of_node_put(np);
+ 			continue;
+ 		}
+ 
+ 		reg = obj->reg;
+-		list_add(&obj->list, &mm->mem.head->list);
++		aipu_mm_reg_list_add(mm, obj);
+ 
+ 		/* get asid of this region */
+ 		if (mm->version > AIPU_ISA_VERSION_ZHOUYI_V1) {
+@@ -1181,6 +1363,8 @@ int aipu_init_mm(struct aipu_memory_manager *mm, struct platform_device *p_dev,
+ 	mm->version = version;
+ 	mm->dev = &p_dev->dev;
+ 	mutex_init(&mm->lock);
++	/* déclaré dans aipu_mm.h mais jamais initialisé dans l'original */
++	rwlock_init(&mm->reg_list_lock);
+ 	mm->sram_disable_head = devm_kzalloc(mm->dev, sizeof(*mm->sram_disable_head), GFP_KERNEL);
+ 	if (!mm->sram_disable_head)
+ 		return -ENOMEM;
+@@ -1227,8 +1411,11 @@ int aipu_init_mm(struct aipu_memory_manager *mm, struct platform_device *p_dev,
+ 
+ 	if (version == AIPU_ISA_VERSION_ZHOUYI_V3) {
+ 		mm->hold_tcb_head = kmem_cache_zalloc(mm->hold_tbuf_cache, GFP_KERNEL);
+-		if (!mm->hold_tcb_head)
++		if (!mm->hold_tcb_head) {
++			/* l'original sortait avec ret == 0 : sonde "réussie" sans tête */
++			ret = -ENOMEM;
+ 			goto finish;
++		}
+ 		INIT_LIST_HEAD(&mm->hold_tcb_head->node);
+ 		mm->hold_tcb_head->nums = 0;
+ 	}
+@@ -1243,8 +1430,14 @@ int aipu_init_mm(struct aipu_memory_manager *mm, struct platform_device *p_dev,
+ 	 * 2: GM is divided half-by-half: for QoS slow & fast tasks, respectively
+ 	 */
+ 	if (version >= AIPU_ISA_VERSION_ZHOUYI_V3) {
+-		ret = device_property_read_u32(mm->dev, "gm-policy", &mm->gm_policy);
+-		if (ret || mm->gm_policy > AIPU_GM_POLICY_HALF_DIVIDED)
++		/*
++		 * Propriété OPTIONNELLE : l'original stockait le code retour dans
++		 * "ret", qui remontait tel quel en fin de fonction -> sonde en
++		 * échec (-EINVAL) dès que le DT/ACPI ne déclare pas "gm-policy"
++		 * (constaté en test QEMU sur noyau 7.0).
++		 */
++		if (device_property_read_u32(mm->dev, "gm-policy", &mm->gm_policy) ||
++		    mm->gm_policy > AIPU_GM_POLICY_HALF_DIVIDED)
+ 			mm->gm_policy = AIPU_GM_POLICY_SHARED;
+ 
+ 		if (IS_ERR(aipu_common_create_attr(mm->dev, &mm->gm_policy_attr, "gm_policy", 0644,
+@@ -1271,6 +1464,17 @@ int aipu_init_mm(struct aipu_memory_manager *mm, struct platform_device *p_dev,
+ 			mm->iova_size = 0x800000000ULL;  // total szie 32GB
+ 
+ #if (KERNEL_VERSION(4, 15, 0) <= LINUX_VERSION_CODE)
++			/*
++			 * alloc_iova()/reserve_iova() puisent dans le cache slab
++			 * "iommu_iova" : il doit être référencé par chaque
++			 * utilisateur d'un iova_domain privé (oubli de l'original).
++			 */
++			ret = iova_cache_get();
++			if (ret) {
++				iommu_group_put(group);
++				goto finish;
++			}
++			mm->iova_cache_ref = true;
+ 			init_iova_domain(&mm->iova_domain, PAGE_SIZE,
+ 					mm->iova_base >> PAGE_SHIFT);
+ #else
+@@ -1335,10 +1539,18 @@ int aipu_deinit_mm(struct aipu_memory_manager *mm)
+ 		}
+ 	}
+ 
++	/*
++	 * aipu_dma_buf_release_importers() existait mais n'était jamais
++	 * appelée : chaque dma-buf importé et non détaché restait attaché et
++	 * référencé après le déchargement du module.
++	 */
++	aipu_dma_buf_release_importers(mm);
++
+ 	if (mm->version == AIPU_ISA_VERSION_ZHOUYI_V3) {
+ 		if (mm->hold_tbuf_cache) {
+ 			aipu_mm_hold_tcb_buf_free(mm);
+-			kmem_cache_free(mm->hold_tbuf_cache, mm->hold_tcb_head);
++			if (mm->hold_tcb_head)
++				kmem_cache_free(mm->hold_tbuf_cache, mm->hold_tcb_head);
+ 			mm->hold_tcb_head = NULL;
+ 			kmem_cache_destroy(mm->hold_tbuf_cache);
+ 			mm->hold_tbuf_cache = NULL;
+@@ -1361,14 +1573,27 @@ int aipu_deinit_mm(struct aipu_memory_manager *mm)
+ 				/* reg has been freed when destroying mm->mem */
+ 			}
+ 
+-			kmem_cache_free(mm->reg_cache, mm->ase[id].head->reg);
++			/*
++			 * aipu_mm_destroy_region() et non kmem_cache_free() : la
++			 * région de tête possède une tête de liste TCB allouée dans
++			 * tbuf_cache ; l'original la fuyait et kmem_cache_destroy()
++			 * signalait "Objects remaining in aipu_tbuf_cache" au
++			 * déchargement du module.
++			 */
++			aipu_mm_destroy_region(mm, mm->ase[id].head->reg);
+ 			kmem_cache_free(mm->obj_cache, mm->ase[id].head);
+ 			mm->ase[id].head = NULL;
+ 		}
+ 	}
+ 
+-	if (mm->has_iommu && mm->version == AIPU_ISA_VERSION_ZHOUYI_V3)
+-		aipu_mm_reserved_iova_for_never_map(mm, IOVA_FREE);
++	/* idempotent : ne libère que ce qui a réellement été réservé */
++	aipu_mm_reserved_iova_for_never_map(mm, IOVA_FREE);
++
++	if (mm->iova_cache_ref) {
++		put_iova_domain(&mm->iova_domain);
++		iova_cache_put();
++		mm->iova_cache_ref = false;
++	}
+ 	mm->res_cnt = 0;
+ 	kmem_cache_destroy(mm->obj_cache);
+ 	mm->obj_cache = NULL;
+@@ -1399,7 +1624,7 @@ static int aipu_mm_direct_alloc(struct aipu_memory_manager *mm, struct aipu_buf_
+ 	}
+ 
+ 	mutex_lock(&mm->lock);
+-	list_add(&obj->list, &mm->mem.head->list);
++	aipu_mm_reg_list_add(mm, obj);
+ 	mutex_unlock(&mm->lock);
+ 
+ 	if (tcb_alloc)
+@@ -1478,7 +1703,13 @@ int aipu_mm_alloc(struct aipu_memory_manager *mm, struct aipu_buf_request *buf_r
+ 	if (!mm || !buf_req)
+ 		return -EINVAL;
+ 
+-	if (!buf_req->bytes || !is_power_of_2(buf_req->align_in_page) ||
++	/*
++	 * bytes vient de l'espace utilisateur : au-delà de 4 Go la taille
++	 * tronquée en u32 (dev_size) décrivait un tampon plus petit que celui
++	 * demandé. Le NPU (V3) ne peut de toute façon pas franchir 4 Go.
++	 */
++	if (!buf_req->bytes || buf_req->bytes >= SZ_4G ||
++	    !is_power_of_2(buf_req->align_in_page) ||
+ 	    buf_req->asid >= ZHOUYI_ASID_COUNT) {
+ 		dev_err(mm->dev, "[malloc] invalid alloc request: bytes 0x%llx, align %u, asid %u",
+ 			buf_req->bytes, buf_req->align_in_page, buf_req->asid);
+@@ -1558,14 +1789,21 @@ tcb_handle:
+ 		spin_unlock_irqrestore(&mm->slock, flags);
+ 	}
+ 
+-	if (mm->version >= AIPU_ISA_VERSION_ZHOUYI_V3) {
+-		if (!aipu_mm_check_address_validity(mm, &buf_req->desc)) {
+-			aipu_mm_free(mm, &buf_req->desc, filp, true);
+-			allocated = false;
+-			ret = -ENOMEM;
+-		}
++	/*
++	 * Ne contrôler (et éventuellement libérer) que ce qui a réellement été
++	 * alloué : l'original appelait aipu_mm_free() sur desc.pa non
++	 * initialisé (valeur venant de l'utilisateur) quand l'allocation avait
++	 * échoué, et renvoyait alors 0 avec allocated == false.
++	 */
++	if (allocated && mm->version >= AIPU_ISA_VERSION_ZHOUYI_V3 &&
++	    !aipu_mm_check_address_validity(mm, &buf_req->desc)) {
++		aipu_mm_free(mm, &buf_req->desc, filp, true);
++		allocated = false;
+ 	}
+ 
++	if (!allocated && !ret)
++		ret = -ENOMEM;
++
+ 	if (!allocated) {
+ 		dev_err(mm->dev,
+ 			"failed allocating: asid %d iova 0x%llx, bytes 0x%llx,"
+@@ -1624,6 +1862,34 @@ static int aipu_mm_direct_free(struct aipu_memory_manager *mm, struct aipu_mem_r
+  *
+  * Return: 0 on success and error code otherwise.
+  */
++/*
++ * AIPU_IOCTL_FREE_BUF : l'original permettait à n'importe quel processus de
++ * libérer le tampon d'un autre en devinant son adresse (le NPU de la
++ * victime écrivait ensuite dans de la mémoire réattribuée). Un appelant
++ * utilisateur (filp != NULL) ne peut libérer que ses propres allocations ;
++ * les appels internes (filp == NULL) ne sont pas restreints.
++ * Appelant : mm->lock tenu.
++ */
++static bool aipu_mm_owner_ok(struct aipu_memory_manager *mm, struct aipu_mem_region *reg,
++			     u64 pa, struct file *filp)
++{
++	struct file *owner = NULL;
++	unsigned long no = 0;
++
++	if (!filp)
++		return true;
++
++	if (reg->reserved) {
++		no = pa_to_bitmap_no(mm, reg, pa);
++		if (reg->pages && no < reg->count && reg->pages[no])
++			owner = reg->pages[no]->filp;
++	} else {
++		owner = reg->filp;
++	}
++
++	return !owner || owner == filp;
++}
++
+ int aipu_mm_free(struct aipu_memory_manager *mm, struct aipu_buf_desc *buf, struct file *filp,
+ 		 bool unlock)
+ {
+@@ -1633,12 +1899,19 @@ int aipu_mm_free(struct aipu_memory_manager *mm, struct aipu_buf_desc *buf, stru
+ 	if (!mm || !buf)
+ 		return -EINVAL;
+ 
+-	reg = aipu_mm_find_region(mm, buf->pa, "free");
+-	if (!reg)
+-		return -EINVAL;
+-
++	/*
++	 * Recherche ET libération sous le même mm->lock : l'original relâchait
++	 * le verrou entre les deux, si bien que deux AIPU_IOCTL_FREE_BUF
++	 * concurrents sur la même adresse provoquaient un double free / UAF
++	 * de la région "directe".
++	 */
+ 	mutex_lock(&mm->lock);
+-	if (reg->reserved)
++	reg = aipu_mm_find_region_no_lock(mm, buf->pa, "free");
++	if (!reg)
++		ret = -EINVAL;
++	else if (!aipu_mm_owner_ok(mm, reg, buf->pa, filp))
++		ret = -EACCES;
++	else if (reg->reserved)
+ 		ret = aipu_mm_free_in_region(mm, buf, reg, unlock);
+ 	else
+ 		ret = aipu_mm_direct_free(mm, reg, unlock);
+@@ -1650,88 +1923,125 @@ int aipu_mm_free(struct aipu_memory_manager *mm, struct aipu_buf_desc *buf, stru
+ 	return ret;
+ }
+ 
+-void tensor_dcache_inval_poc(void *start, void *end) {
+-    uintptr_t line_size, addr_start, addr_end, tmp;
+-
+-    line_size = cache_line_size();
+-    tmp = line_size - 1;
++/*
++ * Maintenance de cache ARMv8 par VA jusqu'au point de cohérence (PoC).
++ * Les helpers du noyau (dcache_inval_poc / dcache_clean_poc) ne sont pas
++ * exportés aux modules : on garde l'assembleur, avec la taille de ligne
++ * minimale du cache D lue dans CTR_EL0 (cache_line_size() renvoie la
++ * granule CWG, potentiellement plus grande que la ligne réelle et donc
++ * susceptible de sauter des lignes).
++ */
++static inline unsigned long aipu_dcache_line_size(void)
++{
++	return 4UL << ((read_sysreg(ctr_el0) >> 16) & 0xf);
++}
+ 
+-    addr_start = (uintptr_t)start;
+-    addr_end = (uintptr_t)end;
++static void tensor_dcache_inval_poc(void *start, void *end)
++{
++	unsigned long line_size = aipu_dcache_line_size();
++	unsigned long mask = line_size - 1;
++	unsigned long addr_start = (unsigned long)start;
++	unsigned long addr_end = (unsigned long)end;
+ 
+-    if (addr_end & tmp) {
+-        addr_end &= ~tmp;
+-        __asm__ __volatile__("dc civac, %0" : : "r" (addr_end) : "memory");
+-    }
++	/*
++	 * Lignes partielles aux extrémités : clean+invalidate pour ne pas
++	 * détruire les données d'un voisin partageant la ligne.
++	 */
++	if (addr_end & mask) {
++		addr_end &= ~mask;
++		asm volatile("dc civac, %0" : : "r" (addr_end) : "memory");
++	}
+ 
+-    if (addr_start & tmp) {
+-        addr_start &= ~tmp;
+-        __asm__ __volatile__("dc civac, %0" : : "r" (addr_start) : "memory");
+-        addr_start += line_size;
+-    }
++	if (addr_start & mask) {
++		addr_start &= ~mask;
++		asm volatile("dc civac, %0" : : "r" (addr_start) : "memory");
++		addr_start += line_size;
++	}
+ 
+-    while (addr_start < addr_end) {
+-        __asm__ __volatile__("dc ivac, %0" : : "r" (addr_start) : "memory");
+-        addr_start += line_size;
+-    }
++	for (; addr_start < addr_end; addr_start += line_size)
++		asm volatile("dc ivac, %0" : : "r" (addr_start) : "memory");
+ 
+-    __asm__ __volatile__("dsb sy" : : : "memory");
++	dsb(sy);
+ }
+ 
+-static void tensor_flush_dcache_range(void *start, void *end) {
+-	uintptr_t addr_start, addr_end;
+-	const uint64_t line_size = cache_line_size();
++static void tensor_flush_dcache_range(void *start, void *end)
++{
++	unsigned long line_size = aipu_dcache_line_size();
++	unsigned long addr_start = (unsigned long)start & ~(line_size - 1);
++	unsigned long addr_end = ALIGN((unsigned long)end, line_size);
+ 
+-	addr_start = (uintptr_t)start;
+-	addr_end = (uintptr_t)end;
++	for (; addr_start < addr_end; addr_start += line_size)
++		asm volatile("dc cvac, %0" : : "r" (addr_start) : "memory");
+ 
+-	// make sure addr_start and addr_end are cache line aligned
+-	addr_start = addr_start & ~(line_size - 1);
+-	addr_end = (addr_end + line_size - 1) & ~(line_size - 1);
++	dsb(sy);
++}
+ 
+-	while (addr_start < addr_end) {
+-		__asm__ volatile ("dc cvac, %0" : : "r" (addr_start) : "memory");
+-        addr_start += line_size;
+-	}
++/*
++ * Calcule la VA noyau d'un tampon [buf->pa, buf->pa + buf->bytes) et
++ * vérifie qu'il est entièrement contenu dans sa région.
++ * Appelant : mm->lock tenu.
++ *
++ * L'original nettoyait/invalidait la RÉGION entière (jusqu'à 3 Go, soit
++ * ~50 millions d'instructions "dc" par ioctl, mutex tenu) au lieu du
++ * tampon demandé.
++ */
++static int aipu_mm_buf_kva_range(struct aipu_memory_manager *mm,
++				 struct aipu_buf_desc *buf, const char *who,
++				 void **start, void **end)
++{
++	struct aipu_mem_region *reg = NULL;
++	u64 offset = 0;
++	u64 bytes = 0;
+ 
+-	// Ensure all cache operations complete
+-	__asm__ volatile ("dsb sy" : : : "memory");
++	reg = aipu_mm_find_region_no_lock(mm, buf->pa, (char *)who);
++	if (!reg || !reg->base_va)
++		return -EINVAL;
+ 
++	offset = buf->pa - reg->base_iova;
++	/* bytes == 0 : compatibilité, on traite jusqu'à la fin de la région */
++	bytes = buf->bytes ? buf->bytes : reg->bytes - offset;
++	if (bytes > reg->bytes - offset)
++		return -EINVAL;
++
++	*start = (char *)reg->base_va + offset;
++	*end = (char *)*start + bytes;
++	return 0;
+ }
+ 
+ /**
+- * @aipu_mm_cache_flush() - invald buffer allocated by aipu_mm_alloc()
++ * @aipu_mm_cache_flush() - clean (write back) the CPU caches of a buffer
+  * @mm:   pointer to memory manager struct initialized in aipu_init_mm()
+- * @buf:  pointer to the buffer descriptor to be invalid
++ * @buf:  pointer to the buffer descriptor
+  *
+  * Return: 0 on success and error code otherwise.
+  */
+ int aipu_mm_cache_flush(struct aipu_memory_manager *mm, struct aipu_buf_desc *buf)
+ {
++	void *start = NULL;
++	void *end = NULL;
+ 	int ret = 0;
+-	struct aipu_mem_region *reg = NULL;
+ 
+ 	if (!mm || !buf)
+ 		return -EINVAL;
+ 
+-	reg = aipu_mm_find_region(mm, buf->pa, "flush");
+-	if (!reg)
+-	{
+-		dev_err(mm->dev, "The region of buf->pa 0x%llx not found\n", buf->pa);
++	/* sans IOMMU, les tampons sont non cachables : rien à faire */
++	if (!mm->has_iommu)
+ 		return 0;
+-	}
+ 
+-	if(mm->has_iommu) {
+-		mutex_lock(&mm->lock);
+-		tensor_flush_dcache_range(reg->base_va, (void *)reg->base_va + reg->bytes);
+-		mutex_unlock(&mm->lock);
+-	}
++	mutex_lock(&mm->lock);
++	ret = aipu_mm_buf_kva_range(mm, buf, "flush", &start, &end);
++	if (!ret)
++		tensor_flush_dcache_range(start, end);
++	mutex_unlock(&mm->lock);
+ 
+-	return ret;
++	/* comportement d'origine conservé : adresse inconnue != erreur UMD */
++	if (ret)
++		dev_dbg(mm->dev, "cache flush: no buffer at 0x%llx\n", buf->pa);
++	return 0;
+ }
+ 
+ /**
+- * @aipu_mm_cache_invalid() - invald buffer allocated by aipu_mm_alloc()
++ * @aipu_mm_cache_invalid() - invalidate the CPU caches of a buffer
+  * @mm:   pointer to memory manager struct initialized in aipu_init_mm()
+  * @buf:  pointer to the buffer descriptor to be invalid
+  *
+@@ -1739,26 +2049,25 @@ int aipu_mm_cache_flush(struct aipu_memory_manager *mm, struct aipu_buf_desc *bu
+  */
+ int aipu_mm_cache_invalid(struct aipu_memory_manager *mm, struct aipu_buf_desc *buf)
+ {
++	void *start = NULL;
++	void *end = NULL;
+ 	int ret = 0;
+-	struct aipu_mem_region *reg = NULL;
+ 
+ 	if (!mm || !buf)
+ 		return -EINVAL;
+ 
+-	reg = aipu_mm_find_region(mm, buf->pa, "invalid");
+-	if (!reg)
+-	{
+-		dev_err(mm->dev, "The region of buf->pa 0x%llx not found\n", buf->pa);
++	if (!mm->has_iommu)
+ 		return 0;
+-	}
+ 
+-	if(mm->has_iommu) {
+-		mutex_lock(&mm->lock);
+-		tensor_dcache_inval_poc(reg->base_va, (void *)reg->base_va + reg->bytes);
+-		mutex_unlock(&mm->lock);
+-	}
++	mutex_lock(&mm->lock);
++	ret = aipu_mm_buf_kva_range(mm, buf, "invalid", &start, &end);
++	if (!ret)
++		tensor_dcache_inval_poc(start, end);
++	mutex_unlock(&mm->lock);
+ 
+-	return ret;
++	if (ret)
++		dev_dbg(mm->dev, "cache invalidate: no buffer at 0x%llx\n", buf->pa);
++	return 0;
+ }
+ 
+ /**
+@@ -1771,30 +2080,40 @@ void aipu_mm_free_buffers(struct aipu_memory_manager *mm, struct file *filp)
+ 	struct aipu_mem_region_obj *obj = NULL;
+ 	struct aipu_mem_region_obj *next = NULL;
+ 
++	if (!mm || !filp || !mm->mem.head)
++		return;
++
+ 	if (mm->version >= AIPU_ISA_VERSION_ZHOUYI_V3_2 && mm->has_iommu)
+ 		aipu_free_all_dma_iova_phy(mm, filp);
+ 
++	/*
++	 * Un seul passage sous mm->lock : l'original parcourait la liste des
++	 * régions SANS verrou dans la seconde boucle (course avec les
++	 * allocations directes d'autres processus).
++	 */
+ 	mutex_lock(&mm->lock);
+ 	list_for_each_entry_safe(obj, next, &mm->mem.head->list, list) {
+-		if (obj->reg->filp == filp)
++		if (!obj->reg)
++			continue;
++		if (obj->reg->reserved) {
++			if (mm->res_cnt)
++				aipu_mm_free_filp_in_region_no_lock(mm, obj->reg, filp);
++		} else if (obj->reg->filp == filp) {
+ 			aipu_mm_direct_free(mm, obj->reg, true);
+-			/* --- reg should not be used below --- */
++			/* --- obj/reg ne doivent plus être utilisés ici --- */
++		}
+ 	}
+ 	mutex_unlock(&mm->lock);
+-
+-	if (mm->res_cnt) {
+-		list_for_each_entry_safe(obj, next, &mm->mem.head->list, list)
+-			aipu_mm_free_filp_in_region(mm, obj->reg, filp);
+-	}
+ }
+ 
+-int aipu_vma_map_pages(struct vm_area_struct *vma, struct page **pages,
++static int aipu_vma_map_pages(struct vm_area_struct *vma, struct page **pages,
+ 				unsigned long num)
+ {
+ 	unsigned long count = vma_pages(vma);
+ 	unsigned long uaddr = vma->vm_start;
+ 	unsigned long offset = vma->vm_pgoff;
+-	int ret, i;
++	unsigned long i = 0;
++	int ret = 0;
+ 
+ 	/* Fail if the user requested offset is beyond the end of the object */
+ 	if (offset >= num)
+@@ -1814,6 +2133,66 @@ int aipu_vma_map_pages(struct vm_area_struct *vma, struct page **pages,
+ 	return 0;
+ }
+ 
++/*
++ * Contrôle d'accès mmap pour une région réservée (appelant : mm->lock).
++ *
++ * L'original laissait n'importe quel processus ayant ouvert /dev/aipu
++ * projeter n'importe quelle adresse de la région de 3 Go, y compris les
++ * tampons (poids, tenseurs) d'un autre processus : fuite d'information
++ * inter-processus. On exige désormais que la projection :
++ *   - tombe dans une allocation existante (bit positionné) ;
++ *   - ne déborde pas de cette allocation ;
++ *   - appartienne au même fichier, sauf tampons internes (owner NULL).
++ * filp == NULL : appel interne (mmap d'un dma-buf exporté) déjà borné par
++ * le cœur dma-buf -> pas de contrôle supplémentaire.
++ */
++static int aipu_mm_check_mmap_access(struct aipu_memory_manager *mm,
++				     struct aipu_mem_region *reg, u64 iova,
++				     unsigned long npages, struct file *filp)
++{
++	unsigned long no = 0;
++	unsigned long start = 0;
++	unsigned long len = 0;
++	struct aipu_virt_page *page = NULL;
++
++	if (!filp)
++		return 0;
++
++	/* région directe (un tampon = une région) : dma_mmap_attrs borne la taille */
++	if (!reg->reserved)
++		return (reg->filp && reg->filp != filp) ? -EACCES : 0;
++
++	if (!reg->pages || !reg->bitmap)
++		return 0;
++
++	no = pa_to_bitmap_no(mm, reg, iova);
++	if (no >= reg->count || !test_bit(no, reg->bitmap))
++		return -EINVAL;
++
++	/*
++	 * Retrouver le début de l'allocation contenant @no : les pages
++	 * intérieures ont pages[x] == NULL ou une longueur nulle.
++	 */
++	start = no;
++	for (;;) {
++		page = reg->pages[start];
++		if (page && page->contiguous_alloc_len)
++			break;
++		if (!start)
++			return -EINVAL;
++		start--;
++	}
++
++	len = page->contiguous_alloc_len;
++	if (start + len <= no || npages > start + len - no)
++		return -EINVAL;
++
++	if (page->filp && page->filp != filp)
++		return -EACCES;
++
++	return 0;
++}
++
+ /**
+  * @aipu_mm_mmap_buf() - mmap an allocated buffer for user thread
+  * @mm: pointer to memory manager struct initialized in aipu_init_mm()
+@@ -1826,28 +2205,35 @@ int aipu_mm_mmap_buf(struct aipu_memory_manager *mm, struct vm_area_struct *vma,
+ {
+ 	int ret = 0;
+ 	dma_addr_t iova = 0;
++	unsigned long pgoff = 0;
+ 	struct aipu_mem_region *reg = NULL;
+ 	struct aipu_phy_block *block = NULL;
+ 
+ 	if (!mm || !vma)
+ 		return -EINVAL;
+ 
+-	iova = vma->vm_pgoff << PAGE_SHIFT;
++	pgoff = vma->vm_pgoff;
++	iova = (dma_addr_t)pgoff << PAGE_SHIFT;
+ 
++	/*
++	 * VM_DONTEXPAND : interdit mremap() d'agrandir la projection au-delà
++	 * du tampon contrôlé ; VM_DONTDUMP : pas de mémoire NPU dans les core
++	 * dumps.
++	 */
+ #if KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE || \
+ 	(defined(__ANDROID_COMMON_KERNEL__) && KERNEL_VERSION(6, 1, 43) <= LINUX_VERSION_CODE)
+-	vm_flags_set(vma, VM_IO);
++	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
+ #else
+-	vma->vm_flags |= VM_IO;
++	vma->vm_flags |= VM_IO | VM_DONTEXPAND | VM_DONTDUMP;
+ #endif
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+ 	vma->vm_page_prot = pgprot_dmacoherent(vma->vm_page_prot);
+ #else
+ 	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+ #endif
+-	if(mm->version >= AIPU_ISA_VERSION_ZHOUYI_V3_2 && mm->has_iommu) {
++	if (mm->version >= AIPU_ISA_VERSION_ZHOUYI_V3_2 && mm->has_iommu) {
+ 		block = aipu_get_block_buffer(mm, iova, "mmap");
+-		if(!block)
++		if (!block)
+ 			return -EINVAL;
+ 
+ 		vma->vm_pgoff = 0;
+@@ -1855,17 +2241,26 @@ int aipu_mm_mmap_buf(struct aipu_memory_manager *mm, struct vm_area_struct *vma,
+ 		if (ret)
+ 			dev_err(mm->dev, "dma mmap failed at iova 0x%llx (ret = %d)", iova, ret);
+ 	} else {
+-		reg = aipu_mm_find_region(mm, iova, "mmap");
+-		if (!reg)
+-			return -EINVAL;
+-		vma->vm_pgoff = (iova - reg->base_iova) >> PAGE_SHIFT;
+-		ret = dma_mmap_attrs(reg->dev, vma, reg->base_va, reg->base_pa,
+-				reg->bytes, reg->attrs);
++		/* région tenue sous mm->lock pendant toute la projection */
++		mutex_lock(&mm->lock);
++		reg = aipu_mm_find_region_no_lock(mm, iova, "mmap");
++		if (!reg) {
++			ret = -EINVAL;
++		} else {
++			ret = aipu_mm_check_mmap_access(mm, reg, iova, vma_pages(vma), filp);
++			if (!ret) {
++				vma->vm_pgoff = (iova - reg->base_iova) >> PAGE_SHIFT;
++				ret = dma_mmap_attrs(reg->dev, vma, reg->base_va, reg->base_pa,
++						     reg->bytes, reg->attrs);
++			}
++		}
++		mutex_unlock(&mm->lock);
+ 		if (ret)
+-			dev_err(mm->dev, "dma_mmap_attrs failed at iova 0x%llx (ret = %d)", iova, ret);
++			dev_err_ratelimited(mm->dev, "mmap failed at iova 0x%llx (ret = %d)",
++					    iova, ret);
+ 	}
+ 
+-	vma->vm_pgoff = iova >> PAGE_SHIFT;
++	vma->vm_pgoff = pgoff;
+ 
+ 	return ret;
+ }
+@@ -1972,15 +2367,23 @@ unlock:
+ char *aipu_mm_get_va(struct aipu_memory_manager *mm, u64 dev_pa)
+ {
+ 	struct aipu_mem_region *reg = NULL;
++	unsigned long flags;
++	char *va = NULL;
+ 
+ 	if (!mm)
+ 		return NULL;
+ 
+-	reg = aipu_mm_find_region(mm, dev_pa, "get_va");
+-	if (!reg)
+-		return NULL;
++	/*
++	 * Appelée depuis l'IRQ (printf temps réel) : verrou de lecture
++	 * non dormant au lieu du mutex de l'original.
++	 */
++	read_lock_irqsave(&mm->reg_list_lock, flags);
++	reg = aipu_mm_find_region_no_lock(mm, dev_pa, "get_va");
++	if (reg && reg->base_va)
++		va = (char *)reg->base_va + (dev_pa - reg->base_iova);
++	read_unlock_irqrestore(&mm->reg_list_lock, flags);
+ 
+-	return (char *)((unsigned long)reg->base_va + dev_pa - reg->base_iova);
++	return va;
+ }
+ 
+ /**
+@@ -1988,6 +2391,8 @@ char *aipu_mm_get_va(struct aipu_memory_manager *mm, u64 dev_pa)
+  * @mm: pointer to memory manager struct initialized in aipu_init_mm()
+  * @pa: address of the TCB
+  *
++ * Utilisable en contexte atomique (IRQ).
++ *
+  * Return: tcb va on success or NULL otherwise.
+  */
+ struct aipu_tcb *aipu_mm_get_tcb(struct aipu_memory_manager *mm, u64 pa)
+@@ -1997,21 +2402,27 @@ struct aipu_tcb *aipu_mm_get_tcb(struct aipu_memory_manager *mm, u64 pa)
+ 	unsigned long flags;
+ 	struct aipu_tcb *tcb = NULL;
+ 
+-	reg = aipu_mm_find_region(mm, pa, "find_tcb");
+-	if (!reg)
++	if (!mm)
+ 		return NULL;
+-	spin_lock_irqsave(&mm->slock, flags);
++
++	/* ordre : reg_list_lock -> slock */
++	read_lock_irqsave(&mm->reg_list_lock, flags);
++	reg = aipu_mm_find_region_no_lock(mm, pa, "find_tcb");
++	if (!reg)
++		goto unlock_list;
++
++	spin_lock(&mm->slock);
+ 	tbuf = aipu_mm_find_tbuf_in_region_no_lock(mm, reg, pa);
+ 	if (!tbuf) {
+-		dev_err(mm->dev, "[get_tcb] no TCB buffer is found at iova 0x%llx", pa);
+-		goto unlock;
++		dev_err_ratelimited(mm->dev, "[get_tcb] no TCB buffer is found at iova 0x%llx", pa);
++	} else {
++		reg = tbuf->reg;
++		tcb = (struct aipu_tcb *)((char *)(reg->base_va) + pa - reg->base_iova);
+ 	}
++	spin_unlock(&mm->slock);
+ 
+-	reg = tbuf->reg;
+-	tcb = (struct aipu_tcb *)((char *)(reg->base_va) + pa - reg->base_iova);
+-
+-unlock:
+-	spin_unlock_irqrestore(&mm->slock, flags);
++unlock_list:
++	read_unlock_irqrestore(&mm->reg_list_lock, flags);
+ 	return tcb;
+ }
+ 
+@@ -2029,18 +2440,24 @@ struct aipu_tcb *aipu_mm_set_tcb_tail(struct aipu_memory_manager *mm, u64 tail)
+ 	unsigned long flags;
+ 	struct aipu_tcb *ret = NULL;
+ 
+-	spin_lock_irqsave(&mm->slock, flags);
+-	tbuf = aipu_mm_find_tcb_buf_no_lock(mm, tail, "set_tail");
+-	if (!tbuf)
+-		goto unlock;
+-
+-	reg = tbuf->reg;
+-	tbuf->tail = tail;
+-	tbuf->tail_tcb = (struct aipu_tcb *)((char *)(reg->base_va) + tail - reg->base_iova);
+-	ret = tbuf->tail_tcb;
++	if (!mm)
++		return NULL;
+ 
+-unlock:
+-	spin_unlock_irqrestore(&mm->slock, flags);
++	/*
++	 * L'original parcourait la liste des régions sous slock seul : aucune
++	 * protection contre un retrait concurrent de région.
++	 */
++	read_lock_irqsave(&mm->reg_list_lock, flags);
++	spin_lock(&mm->slock);
++	tbuf = aipu_mm_find_tcb_buf_no_lock(mm, tail, "set_tail");
++	if (tbuf) {
++		reg = tbuf->reg;
++		tbuf->tail = tail;
++		tbuf->tail_tcb = (struct aipu_tcb *)((char *)(reg->base_va) + tail - reg->base_iova);
++		ret = tbuf->tail_tcb;
++	}
++	spin_unlock(&mm->slock);
++	read_unlock_irqrestore(&mm->reg_list_lock, flags);
+ 	return ret;
+ }
+ 
+@@ -2059,7 +2476,6 @@ int aipu_mm_link_tcb(struct aipu_memory_manager *mm, u64 prev_tail, u32 next_hea
+ 	struct aipu_hold_tcb_buf *htbuf = NULL;
+ 	unsigned long flags;
+ 	int ret = 0;
+-	u32 temp = 0;
+ 
+ 	htbuf = aipu_mm_get_hold_htbuf(mm, prev_tail);
+ 	if (!htbuf)
+@@ -2067,7 +2483,7 @@ int aipu_mm_link_tcb(struct aipu_memory_manager *mm, u64 prev_tail, u32 next_hea
+ 
+ 	spin_lock_irqsave(&mm->shlock, flags);
+ 	htbuf->hold_tcb->next = next_head_32;
+-	temp = htbuf->hold_tcb->next;
++	(void)READ_ONCE(htbuf->hold_tcb->next);	/* relecture : écriture postée vers le NPU */
+ 	htbuf->next_head = next_head_32;
+ 	if (htbuf->status == AIPU_MEM_HOLD_TYPE_LINK_PREV)
+ 		htbuf->status = AIPU_MEM_HOLD_TYPE_LINKED;
+@@ -2100,7 +2516,7 @@ int aipu_mm_unlink_tcb(struct aipu_memory_manager *mm, u64 curr_hold, bool free_
+ 	struct aipu_buf_desc buf;
+ 	unsigned long flags;
+ 	int ret = 0;
+-	u32 temp = 0;
++	u64 tbuf_head = 0;
+ 	int prev_status = -1, prev_index = -1;
+ 
+ 	if (!mm)
+@@ -2148,7 +2564,7 @@ int aipu_mm_unlink_tcb(struct aipu_memory_manager *mm, u64 curr_hold, bool free_
+ 
+ 	if (prev_htbuf) {
+ 		prev_htbuf->hold_tcb->next = 0;
+-		temp = prev_htbuf->hold_tcb->next;
++		(void)READ_ONCE(prev_htbuf->hold_tcb->next);	/* relecture : écriture postée vers le NPU */
+ 		if (prev_htbuf->status == AIPU_MEM_HOLD_TYPE_LINK_NEXT) {
+ 			prev_htbuf->status = AIPU_MEM_HOLD_TYPE_IDLE;
+ 		} else if (prev_htbuf->status == AIPU_MEM_HOLD_TYPE_LINKED) {
+@@ -2165,7 +2581,7 @@ int aipu_mm_unlink_tcb(struct aipu_memory_manager *mm, u64 curr_hold, bool free_
+ 	tbuf->tail_tcb->next = 0;
+ 	tbuf->dep_job_id = 0;
+ 	tbuf->pinned = false;
+-	temp = tbuf->tail_tcb->next;
++	(void)READ_ONCE(tbuf->tail_tcb->next);	/* relecture : écriture postée vers le NPU */
+ 	htbuf->prev_head = 0;
+ 	htbuf->prev_tail = 0;
+ 
+@@ -2182,13 +2598,20 @@ int aipu_mm_unlink_tcb(struct aipu_memory_manager *mm, u64 curr_hold, bool free_
+ 		mm->hold_tcb_head->hold_index);
+ 
+ unlock:
++	/*
++	 * Capturer l'adresse et remettre prev_tbuf à NULL SOUS le verrou :
++	 * l'original lisait tbuf->head et écrivait htbuf->prev_tbuf après
++	 * l'avoir relâché (course avec la moitié basse de l'IRQ).
++	 */
++	if (!ret)
++		tbuf_head = tbuf->head;
++	htbuf->prev_tbuf = NULL;
+ 	spin_unlock_irqrestore(&mm->shlock, flags);
+ 	if (!ret && free_tcb) {
+ 		memset(&buf, 0, sizeof(buf));
+-		buf.pa = tbuf->head;
++		buf.pa = tbuf_head;
+ 		aipu_mm_free(mm, &buf, NULL, false);
+ 	}
+-	htbuf->prev_tbuf = NULL;
+ 	return ret;
+ }
+ 
+@@ -2202,15 +2625,16 @@ void aipu_mm_pin_tcb(struct aipu_memory_manager *mm, u64 tail)
+ 	struct aipu_tcb_buf *tbuf = NULL;
+ 	unsigned long flags;
+ 
+-	spin_lock_irqsave(&mm->slock, flags);
+-	tbuf = aipu_mm_find_tcb_buf_no_lock(mm, tail, NULL);
+-	if (!tbuf)
+-		goto unlock;
+-
+-	tbuf->pinned = true;
++	if (!mm)
++		return;
+ 
+-unlock:
+-	spin_unlock_irqrestore(&mm->slock, flags);
++	read_lock_irqsave(&mm->reg_list_lock, flags);
++	spin_lock(&mm->slock);
++	tbuf = aipu_mm_find_tcb_buf_no_lock(mm, tail, NULL);
++	if (tbuf)
++		tbuf->pinned = true;
++	spin_unlock(&mm->slock);
++	read_unlock_irqrestore(&mm->reg_list_lock, flags);
+ }
+ 
+ u64 aipu_mm_get_asid_base(struct aipu_memory_manager *mm, u32 asid)
+@@ -2478,8 +2902,14 @@ static void riscv_invalidate_cache_range(void *vaddr, size_t size)
+ 	#error "Unsupported architecture."
+ #endif
+ 
+-// Initialize cache operation pointer
+-static int __init init_cache_ops(struct aipu_memory_manager *mm)
++/*
++ * Initialize cache operation pointer.
++ * L'original était marqué __init alors qu'il est appelé depuis la sonde
++ * (aipu_init_mm) : après le chargement du module la section .init.text
++ * est libérée -> exécution de mémoire libérée lors d'une sonde différée
++ * (-EPROBE_DEFER) ou d'un unbind/bind.
++ */
++static int init_cache_ops(struct aipu_memory_manager *mm)
+ {
+ 	struct __cache_ops *cache_ops = &mm->cache_ops;
+ 	cache_ops->cache_line_size = get_cache_line_size();
+@@ -2543,7 +2973,7 @@ static struct aipu_iova_buffer *aipu_get_iova_buffer(struct aipu_memory_manager
+ 	struct aipu_iova_buffer *buffer = NULL;
+ 
+ 	if (!mm) {
+-		dev_err(mm->dev, "Invalid parameter to get iova buffer %s.\n", str);
++		pr_err("aipu: invalid parameter to get iova buffer %s\n", str ? str : "");
+ 		return NULL;
+ 	}
+ 
+@@ -2569,7 +2999,7 @@ struct aipu_phy_block *aipu_get_block_buffer(struct aipu_memory_manager *mm, u64
+ 	bool find = false;
+ 
+ 	if (!mm) {
+-		dev_err(mm->dev, "Invalid parameter to get iova buffer %s.\n", str);
++		pr_err("aipu: invalid parameter to get iova buffer %s\n", str ? str : "");
+ 		return NULL;
+ 	}
+ 
+@@ -2599,7 +3029,7 @@ struct aipu_iova_buffer *aipu_get_iova_buffer_by_exec_id(struct aipu_memory_mana
+ 	struct aipu_iova_buffer *buffer = NULL;
+ 
+ 	if (!mm) {
+-		dev_err(mm->dev, "Invalid parameter to get iova buffer %s.\n", str);
++		pr_err("aipu: invalid parameter to get iova buffer %s\n", str ? str : "");
+ 		return NULL;
+ 	}
+ 
+@@ -2737,12 +3167,12 @@ static struct page **aipu_dma_alloc_pages(struct device *dev,
+ 	struct page **pages;
+ 	unsigned int i = 0, nid = dev_to_node(dev);
+ 
+-	order_mask &= (2U << MAX_ORDER) - 1;
++	order_mask &= GENMASK(AIPU_MAX_PAGE_ORDER, 0);
+ 	//pr_info("order_mask 0x%lx\n", order_mask);
+ 	if (!order_mask)
+ 		return NULL;
+ 
+-	pages = kvzalloc(count * sizeof(*pages), GFP_KERNEL);
++	pages = kvcalloc(count, sizeof(*pages), GFP_KERNEL);
+ 	if (!pages)
+ 		return NULL;
+ 
+@@ -2789,7 +3219,7 @@ static struct page **aipu_dma_alloc_pages(struct device *dev,
+ 	return pages;
+ }
+ 
+-int aipu_add_block_into_buffer(struct aipu_iova_buffer *buffer, struct aipu_phy_block *block)
++static int aipu_add_block_into_buffer(struct aipu_iova_buffer *buffer, struct aipu_phy_block *block)
+ {
+ 	struct aipu_dma_buf_priv *priv;
+ 	if (!buffer || !block)
+@@ -2811,7 +3241,7 @@ int aipu_add_block_into_buffer(struct aipu_iova_buffer *buffer, struct aipu_phy_
+ 	return 0;
+ }
+ 
+-struct aipu_phy_block *aipu_remove_block_node(struct aipu_iova_buffer *buffer, u64 pa)
++static struct aipu_phy_block *aipu_remove_block_node(struct aipu_iova_buffer *buffer, u64 pa)
+ {
+ 	struct aipu_phy_block *block = NULL;
+ 	struct aipu_phy_block *tmp;
+@@ -2943,18 +3373,11 @@ int aipu_alloc_dma_iova_phy(struct aipu_memory_manager *mm, struct aipu_buf_requ
+ {
+ 	struct aipu_iova_buffer *buffer = NULL;
+ 	struct aipu_phy_block *block = NULL;
+-	struct iommu_domain *domain;
+-	struct iova_domain *iovad;
+ 	int ret = 0;
+ 
+ 	if (!mm || !buf_req)
+ 		return -EINVAL;
+ 
+-	if (buf_req->alloc_mode != AIPU_DMA_BUF_MALLOC_DEFAULT) {
+-		domain = mm->iommu_domain;
+-		iovad = &mm->iova_domain;
+-	}
+-
+ 	switch (buf_req->alloc_mode) {
+ 	case AIPU_DMA_BUF_MALLOC_DEFAULT:
+ 		//support standard dma api and reserved memory
+@@ -3026,7 +3449,13 @@ int aipu_alloc_dma_iova_phy(struct aipu_memory_manager *mm, struct aipu_buf_requ
+ 		goto OUT;
+ 	}
+ 
+-	return 0;
++	/*
++	 * "return 0" dans l'original : l'échec de aipu_mm_alloc() (mode par
++	 * défaut, le seul utilisé sur SKY1/V3) était masqué et l'UMD recevait
++	 * une adresse NPU non initialisée comme si l'allocation avait réussi
++	 * (constaté en test QEMU : REQ_BUF de 8 Gio "réussi").
++	 */
++	return ret;
+ 
+ err_free_phy:
+ 	aipu_free_phy_block(mm, block);
+@@ -3039,13 +3468,15 @@ OUT:
+ 
+ int aipu_free_dma_iova_phy(struct aipu_memory_manager *mm, struct aipu_buf_desc *desc, struct file *filp)
+ {
+-	u64 exec_id = desc->exec_id;
++	u64 exec_id = 0;
+ 	struct aipu_iova_buffer* buffer = NULL;
+ 	struct aipu_phy_block *block, *tmp;
+ 	bool free_iova = true;
+ 
++	/* l'original lisait desc->exec_id avant ce test */
+ 	if (!desc || !mm)
+ 		return -EINVAL;
++	exec_id = desc->exec_id;
+ 
+ 	if (!desc->exec_id)
+ 		return aipu_mm_free(mm, desc, filp, true);
+diff --git a/driver/armchina-npu/aipu_mm.h b/driver/armchina-npu/aipu_mm.h
+index aae08fc..067b465 100755
+--- a/driver/armchina-npu/aipu_mm.h
++++ b/driver/armchina-npu/aipu_mm.h
+@@ -251,9 +251,9 @@ struct aipu_memory_manager {
+ 	struct device *dev;
+ 	struct mutex lock; /* Protect sram disabled head/importer bufs struct */
+ 	/*
+-	 * Protects the mem.head region list against concurrent readers that
+-	 * cannot sleep (IRQ handler, code under slock/manager->lock). Writers
+-	 * hold both @lock and this lock (write side).
++	 * Protège la liste mem.head contre les lecteurs qui ne peuvent pas
++	 * dormir (IRQ, code sous slock/manager->lock). Les écrivains tiennent
++	 * @lock ET ce verrou en écriture. Ordre : lock -> reg_list_lock -> slock.
+ 	 */
+ 	rwlock_t reg_list_lock;
+ 	int res_cnt;
+@@ -291,6 +291,8 @@ struct aipu_memory_manager {
+ 	struct iova_domain *never_map_iovad;
+ 	struct iova *never_map_iova[AIPU_MM_NEVER_MAP_MAX];
+ 	int never_map_cnt;
++	/* true si iova_cache_get() a été appelé pour @iova_domain (V3_2) */
++	bool iova_cache_ref;
+ };
+ 
+ int aipu_init_mm(struct aipu_memory_manager *mm, struct platform_device *p_dev, int version);
+@@ -334,7 +336,7 @@ void aipu_cache_flush(struct aipu_memory_manager *mm, void *vaddr, size_t size);
+ void aipu_cache_clean(struct aipu_memory_manager *mm, void *vaddr, size_t size);
+ void aipu_cache_invalidate(struct aipu_memory_manager *mm, void *vaddr, size_t size);
+ struct aipu_phy_block *aipu_get_block_buffer(struct aipu_memory_manager *mm, u64 iova, char* str);
+-struct aipu_iova_buffer *aipu_get_iova_buffer_by_job_id(struct aipu_memory_manager *mm, u64 exec_id, char* str);
++struct aipu_iova_buffer *aipu_get_iova_buffer_by_exec_id(struct aipu_memory_manager *mm, u64 exec_id, char *str);
+ int aipu_rebind_dma_iova_phy(struct aipu_memory_manager *mm, struct aipu_rebind_buf_desc *desc, struct file *filp);
+ int aipu_bind_dma_iova_phy(struct aipu_memory_manager *mm, struct aipu_bind_buf_desc *desc, struct file *filp);
+ #endif /* __AIPU_MM_H__ */
+diff --git a/driver/armchina-npu/aipu_priv.c b/driver/armchina-npu/aipu_priv.c
+index 1f29f70..a023d94 100755
+--- a/driver/armchina-npu/aipu_priv.c
++++ b/driver/armchina-npu/aipu_priv.c
+@@ -15,7 +15,13 @@ static int init_misc_dev(struct aipu_priv *aipu)
+ 	aipu->misc.minor = MISC_DYNAMIC_MINOR;
+ 	aipu->misc.name = "aipu";
+ 	aipu->misc.fops = aipu->aipu_fops;
+-	aipu->misc.mode = 0666;
++	/*
++	 * 0666 dans l'original : tout utilisateur local pouvait piloter le
++	 * DMA du NPU et écrire ses registres (AIPU_IOCTL_REQ_IO). On restreint
++	 * à root + groupe ; la règle udev livrée par le paquet attribue le
++	 * groupe "render" (comme les GPU/NPU) et l'ACL "uaccess" de session.
++	 */
++	aipu->misc.mode = 0660;
+ 	return misc_register(&aipu->misc);
+ }
+ 
+@@ -137,11 +143,18 @@ int deinit_aipu_priv(struct aipu_priv *aipu)
+ 	if (!aipu)
+ 		return 0;
+ 
+-	aipu->ops->destroy_partitions(aipu);
++	/*
++	 * Ordre corrigé : rendre d'abord /dev/aipu indisponible (plus de
++	 * nouvel open), puis arrêter le matériel/IRQ, puis le job manager et
++	 * enfin la mémoire. L'original retirait le nœud en dernier et laissait
++	 * is_init à 1 pendant tout le démontage.
++	 */
++	aipu->is_init = 0;
++	deinit_misc_dev(aipu);
++	if (aipu->ops && aipu->ops->destroy_partitions)
++		aipu->ops->destroy_partitions(aipu);
+ 	deinit_aipu_job_manager(&aipu->job_manager);
+ 	aipu_deinit_mm(&aipu->mm);
+-	deinit_misc_dev(aipu);
+-	aipu->is_init = 0;
+ 
+ 	return 0;
+ }
+@@ -189,7 +202,8 @@ int aipu_priv_query_partition_capability(struct aipu_priv *aipu, struct aipu_par
+ 	u32 core_cnt = 0;
+ 	u32 en_core_cnt = 0;
+ 
+-	if (unlikely(!aipu && !cap))
++	/* "&&" dans l'original : un seul pointeur NULL passait le test */
++	if (unlikely(!aipu || !cap || !aipu->partitions))
+ 		return -EINVAL;
+ 
+ 	for (id = 0; id < aipu->partition_cnt; id++) {
+@@ -200,7 +214,8 @@ int aipu_priv_query_partition_capability(struct aipu_priv *aipu, struct aipu_par
+ 		cap[id].config = partition->config;
+ 		cap[id].info.reg_base = partition->reg->phys;
+ 		cap[id].cluster_cnt = partition->cluster_cnt;
+-		for (iter = 0; iter < partition->cluster_cnt; iter++) {
++		for (iter = 0; iter < partition->cluster_cnt &&
++		     iter < ARRAY_SIZE(cap[id].clusters); iter++) {
+ 			core_cnt = partition->clusters[iter].core_cnt;
+ 			en_core_cnt = atomic_read(&partition->clusters[iter].en_core_cnt);
+ 
+@@ -232,6 +247,10 @@ int aipu_priv_query_capability(struct aipu_priv *aipu, struct aipu_cap *cap)
+ 	cap->is_homogeneous = 1;
+ 	cap->asid_cnt = aipu_mm_get_asid_cnt(&aipu->mm);
+ 
++	/* aucune partition : ins_cap[0]/partitions[0] seraient hors bornes */
++	if (!cap->partition_cnt || !aipu->partitions)
++		return -ENODEV;
++
+ 	ins_cap = kcalloc(cap->partition_cnt, sizeof(*ins_cap), GFP_KERNEL);
+ 	if (!ins_cap)
+ 		return -ENOMEM;
+diff --git a/driver/armchina-npu/config.h b/driver/armchina-npu/config.h
+index 89136e9..fd1a109 100755
+--- a/driver/armchina-npu/config.h
++++ b/driver/armchina-npu/config.h
+@@ -16,4 +16,18 @@
+ #define AIPU_CONFIG_ENABLE_INTR_PROFILING   0
+ #define AIPU_USE_STANDARD_DMA_API_FOR_V3_2  0
+ 
++/*
++ * Version renvoyée à l'UMD (AIPU_IOCTL_GET_DRIVER_VERSION).
++ * Hors arbre : fournie par -DKMD_VERSION (driver/Makefile, dkms.conf).
++ * Dans l'arbre : CONFIG_ARMCHINA_NPU_KMD_VERSION (Kconfig, chaîne déjà
++ * entre guillemets dans autoconf.h) ; repli sur la valeur par défaut.
++ */
++#ifndef KMD_VERSION
++#ifdef CONFIG_ARMCHINA_NPU_KMD_VERSION
++#define KMD_VERSION CONFIG_ARMCHINA_NPU_KMD_VERSION
++#else
++#define KMD_VERSION "5.11.0"
++#endif
++#endif
++
+ #endif /* __CONFIG_H__ */
+diff --git a/driver/armchina-npu/include/cix_sky1_soc.h b/driver/armchina-npu/include/cix_sky1_soc.h
+index c60b5b9..9ac1608 100644
+--- a/driver/armchina-npu/include/cix_sky1_soc.h
++++ b/driver/armchina-npu/include/cix_sky1_soc.h
+@@ -1,5 +1,5 @@
+-// SPDX-License-Identifier: GPL-2.0
+-// Copyright 2024 Cix Technology Group Co., Ltd. All Rights Reserved.
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Copyright 2024 Cix Technology Group Co., Ltd. All Rights Reserved. */
+ #ifndef __CIX_SKY1_SOC_H__
+ #define __CIX_SKY1_SOC_H__
+ 
+@@ -10,9 +10,28 @@
+ #include "aipu_priv.h"
+ 
+ #define CIX_NPU_PD_MAX_NUM				(3)
++
++/*
++ * État privé de la glue SKY1 / CD8180.
++ *
++ * Modifications d'architecture :
++ *  - un device_link PAR domaine (pd_link[]) au lieu d'un seul champ "link"
++ *    jamais renseigné : l'original ne pouvait pas supprimer les liens qu'il
++ *    créait avant dev_pm_domain_detach() ;
++ *  - pd_cnt : nombre de domaines réellement attachés (DT) ou de cœurs ACPI
++ *    réellement trouvés. L'original bouclait toujours sur CIX_NPU_PD_NUM et
++ *    déréférençait des entrées NULL si la table ACPI/DT en décrivait moins ;
++ *  - acpi_cores : en ACPI, pd_core[] sont de vrais périphériques plate-forme
++ *    obtenus par bus_find_device_by_fwnode() (référence à rendre par
++ *    put_device()), et non des périphériques virtuels de domaine PM.
++ */
+ struct cix_aipu_priv {
+ 	struct device *pd_core[CIX_NPU_PD_MAX_NUM];
+-	struct device_link *link;
++	struct device_link *pd_link[CIX_NPU_PD_MAX_NUM];
++	int pd_cnt;
++	bool acpi_cores;
++	/* références PM runtime prises sur les cœurs ACPI (resume_and_get) */
++	int acpi_core_refs;
+ 	struct device *opp_pmdomain;
+ 	struct device_link *opp_dl;
+ 	struct devfreq_dev_profile devfreq_profile;
+diff --git a/driver/armchina-npu/sky1/sky1.c b/driver/armchina-npu/sky1/sky1.c
+index 394e0bb..7c62a5e 100644
+--- a/driver/armchina-npu/sky1/sky1.c
++++ b/driver/armchina-npu/sky1/sky1.c
+@@ -1,7 +1,20 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright 2024 Cix Technology Group Co., Ltd. All Rights Reserved.*/
+ /**
+- * SoC: CIX SKY1 platform
++ * SoC: CIX SKY1 platform (CD8180 - Orange Pi 6 Plus, Radxa Orion O6...)
++ *
++ * Glue plate-forme : domaines d'alimentation des cœurs NPU (DT : genpd
++ * SCMI "pd_core0..2" ; ACPI : périphériques enfants "CRE*"), PM runtime,
++ * DVFS optionnel (noyau vendeur CIX uniquement), puis délégation au cœur
++ * ArmChina (armchina_aipu_probe/remove).
++ *
++ * Révision pour Linux 7.x (Ubuntu 26.04 LTS) :
++ *  - .remove renvoie void (API plate-forme >= 6.11) ;
++ *  - toutes les sorties d'erreur de probe() libèrent ce qui a été pris ;
++ *  - références PM runtime équilibrées (ACPI) et liens de périphériques
++ *    supprimés avant le détachement des domaines (DT) ;
++ *  - plus de variable globale exportée (CIX_NPU_PD_NUM) ni de pointeur
++ *    déréférencé sans contrôle.
+  */
+ 
+ #include <linux/module.h>
+@@ -21,9 +34,10 @@
+ 
+ #define NPU_CORE_ACPI_NAME_PREFIX       "CRE"
+ 
+-int CIX_NPU_PD_NUM = CIX_NPU_PD_MAX_NUM;
++/* nombre de domaines/cœurs attendus (dépend de "core_mask") */
++static int cix_npu_pd_num = CIX_NPU_PD_MAX_NUM;
+ 
+-static const char *cix_npu_pd_names[CIX_NPU_PD_MAX_NUM] = {
++static const char * const cix_npu_pd_names[CIX_NPU_PD_MAX_NUM] = {
+ 	"pd_core0", "pd_core1", "pd_core2",
+ };
+ 
+@@ -31,273 +45,283 @@ static struct aipu_soc sky1 = {
+ 	.priv = NULL,
+ };
+ 
++/* une seule instance NPU sur SKY1 */
+ static struct cix_aipu_priv *cix_aipu_priv;
+ 
+-struct cix_aipu_priv* sky1_priv_init(struct device *dev)
+-{
+-	cix_aipu_priv = devm_kzalloc(dev, sizeof(*cix_aipu_priv), GFP_KERNEL);
+-	if (!cix_aipu_priv)
+-		return ERR_PTR(-ENOMEM);
+-	return cix_aipu_priv;
+-}
+-
++#ifdef CONFIG_ENABLE_DEVFREQ
++/*
++ * DVFS : dépend de scmi_device_get_freq()/scmi_device_set_freq()/
++ * scmi_device_opp_table_parse(), présents uniquement dans le noyau
++ * vendeur CIX. Désactivé par défaut (BUILD_NPU_DEVFREQ=n).
++ */
+ static void remove_debugfs_dir(const char *name)
+ {
+-    struct dentry *dentry;
+-    struct dentry *parent = debugfs_lookup("opp", NULL);
++	struct dentry *dentry;
++	struct dentry *parent = debugfs_lookup("opp", NULL);
+ 
+-    if (IS_ERR_OR_NULL(parent)) {
+-        pr_err("Failed to lookup opp debugfs directory\n");
+-        return;
+-    }
++	if (IS_ERR_OR_NULL(parent))
++		return;
+ 
+-    dentry = debugfs_lookup(name, parent);
+-    if (IS_ERR_OR_NULL(dentry)) {
+-        pr_err("Failed to lookup %s debugfs directory\n", name);
+-        dput(parent);
+-        return;
+-    }
+-
+-    debugfs_remove_recursive(dentry);
+-
+-    dput(dentry);
+-    dput(parent);
++	dentry = debugfs_lookup(name, parent);
++	if (!IS_ERR_OR_NULL(dentry)) {
++		debugfs_remove_recursive(dentry);
++		dput(dentry);
++	}
++	dput(parent);
+ }
+-#ifdef CONFIG_ENABLE_DEVFREQ 
++
+ static int sky1_npu_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
+ {
+-    struct dev_pm_opp *opp;
+-    unsigned long pre_freq;
+-    unsigned long target_freq = *freq;
+-    int ret;
+-
+-    opp = devfreq_recommended_opp(dev, freq, flags);
+-    if (IS_ERR(opp)) {
+-        dev_err(dev, "Failed to get recommended opp instance\n");
+-        ret = PTR_ERR(opp);
+-        return ret;
+-    }
+-    dev_pm_opp_put(opp);
+-    pre_freq = scmi_device_get_freq(cix_aipu_priv->opp_pmdomain);
+-    ret = scmi_device_set_freq(cix_aipu_priv->opp_pmdomain, *freq);
+-
+-    dev_dbg(dev, "%s: target=%ld, previous=%ld, current=%ld.",
+-                    __func__, target_freq, pre_freq, *freq);
+-
+-    return ret;
++	struct dev_pm_opp *opp;
++	unsigned long pre_freq;
++	unsigned long target_freq = *freq;
++	int ret;
++
++	opp = devfreq_recommended_opp(dev, freq, flags);
++	if (IS_ERR(opp)) {
++		dev_err(dev, "Failed to get recommended opp instance\n");
++		return PTR_ERR(opp);
++	}
++	dev_pm_opp_put(opp);
++	pre_freq = scmi_device_get_freq(cix_aipu_priv->opp_pmdomain);
++	ret = scmi_device_set_freq(cix_aipu_priv->opp_pmdomain, *freq);
++
++	dev_dbg(dev, "%s: target=%lu, previous=%lu, current=%lu.",
++		__func__, target_freq, pre_freq, *freq);
++
++	return ret;
+ }
+ 
+ static int sky1_npu_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+ {
+-    *freq = scmi_device_get_freq(cix_aipu_priv->opp_pmdomain);
+-    dev_dbg(dev, "%s: %ld", __func__, *freq);
+-
+-    return 0;
++	*freq = scmi_device_get_freq(cix_aipu_priv->opp_pmdomain);
++	return 0;
+ }
+ 
+ static int sky1_npu_devfreq_get_dev_status(struct device *dev,
+-                            struct devfreq_dev_status *stat)
++					   struct devfreq_dev_status *stat)
+ {
+-    dev_dbg(dev, "%s\n", __func__);
+-
+-    stat->current_frequency = scmi_device_get_freq(cix_aipu_priv->opp_pmdomain);
+-
+-    return 0;
++	stat->current_frequency = scmi_device_get_freq(cix_aipu_priv->opp_pmdomain);
++	return 0;
+ }
+ 
+-static int sky1_npu_devfreq_init(struct device *dev, struct cix_aipu_priv *cix_aipu_priv)
++static int sky1_npu_devfreq_init(struct device *dev, struct cix_aipu_priv *priv)
+ {
+-    struct dev_pm_opp *opp;
+-    struct devfreq_dev_profile *profile;
+-    unsigned long freq;
+-    int opp_count;
+-    int i;
+-    int ret;
+-
+-    dev_dbg(dev, "%s\n", __func__);
+-
+-    profile = &(cix_aipu_priv->devfreq_profile);
++	struct dev_pm_opp *opp;
++	struct devfreq_dev_profile *profile = &priv->devfreq_profile;
++	unsigned long freq;
++	int opp_count;
++	int i;
++	int ret;
+ 
+ #ifdef CONFIG_ARM_SCMI_SUPPORT_DT_ACPI
+-	cix_aipu_priv->opp_pmdomain = fwnode_dev_pm_domain_attach_by_name(dev, "perf");
++	priv->opp_pmdomain = fwnode_dev_pm_domain_attach_by_name(dev, "perf");
+ #else
+-  	cix_aipu_priv->opp_pmdomain = dev_pm_domain_attach_by_name(dev, "perf");
++	priv->opp_pmdomain = dev_pm_domain_attach_by_name(dev, "perf");
+ #endif
++	if (IS_ERR_OR_NULL(priv->opp_pmdomain)) {
++		dev_err(dev, "Failed to get perf domain");
++		priv->opp_pmdomain = NULL;
++		return -ENODEV;
++	}
++
++	priv->opp_dl = device_link_add(dev, priv->opp_pmdomain,
++				       DL_FLAG_RPM_ACTIVE | DL_FLAG_PM_RUNTIME |
++				       DL_FLAG_STATELESS);
++	if (!priv->opp_dl) {
++		ret = -ENODEV;
++		goto detach_opp;
++	}
++
++	ret = scmi_device_opp_table_parse(priv->opp_pmdomain);
++	if (ret) {
++		dev_err(dev, "Failed to add opps to the device");
++		ret = -ENODEV;
++		goto unlink_opp;
++	}
++	opp_count = dev_pm_opp_get_opp_count(priv->opp_pmdomain);
++	if (opp_count <= 0) {
++		dev_err(dev, "Failed to get opps count.");
++		ret = -EINVAL;
++		goto unlink_opp;
++	}
++
++	/* l'original ne testait pas le retour de kmalloc_array() */
++	profile->freq_table = kcalloc(opp_count, sizeof(unsigned long), GFP_KERNEL);
++	if (!profile->freq_table) {
++		ret = -ENOMEM;
++		goto unlink_opp;
++	}
++
++	for (i = 0, freq = 0; i < opp_count; i++, freq++) {
++		opp = dev_pm_opp_find_freq_ceil(priv->opp_pmdomain, &freq);
++		if (IS_ERR(opp))
++			break;
++		dev_pm_opp_put(opp);
++		profile->freq_table[i] = freq;
++
++		ret = dev_pm_opp_add(dev, freq, 0);
++		if (ret) {
++			dev_err(dev, "Failed to add opp %lu Hz", freq);
++			while (i-- > 0)
++				dev_pm_opp_remove(dev, profile->freq_table[i]);
++			ret = -ENODEV;
++			goto free_table;
++		}
++	}
++
++	profile->max_state = i;
++	profile->polling_ms = 50;
++	profile->target = sky1_npu_devfreq_target;
++	profile->get_dev_status = sky1_npu_devfreq_get_dev_status;
++	profile->get_cur_freq = sky1_npu_devfreq_get_cur_freq;
++
++	priv->devfreq = devm_devfreq_add_device(dev, profile, DEVFREQ_GOV_USERSPACE, NULL);
++	if (IS_ERR(priv->devfreq)) {
++		dev_err(dev, "Failed to add devfreq device");
++		ret = PTR_ERR(priv->devfreq);
++		priv->devfreq = NULL;
++		goto remove_table;
++	}
+ 
+-    if (IS_ERR_OR_NULL(cix_aipu_priv->opp_pmdomain)) {
+-        dev_err(dev, "Failed to get perf domain");
+-        return -EFAULT;
+-    }
+-    cix_aipu_priv->opp_dl = device_link_add(dev, cix_aipu_priv->opp_pmdomain,
+-                            DL_FLAG_RPM_ACTIVE |
+-                            DL_FLAG_PM_RUNTIME |
+-                            DL_FLAG_STATELESS);
+-    if (IS_ERR_OR_NULL(cix_aipu_priv->opp_dl)) {
+-        ret = -ENODEV;
+-        goto detach_opp;
+-    }
+-
+-    /* Add opps to opp power domain. */
+-    ret = scmi_device_opp_table_parse(cix_aipu_priv->opp_pmdomain);
+-    if (ret) {
+-        dev_err(dev, "Failed to add opps to the device");
+-        ret = -ENODEV;
+-        goto unlink_opp;
+-    }
+-    opp_count = dev_pm_opp_get_opp_count(cix_aipu_priv->opp_pmdomain);
+-    if (opp_count <= 0) {
+-        dev_err(dev, "Failed to get opps count.");
+-        ret = -EINVAL;
+-        goto unlink_opp;
+-    }
+-    profile->freq_table = kmalloc_array(opp_count, sizeof(unsigned long), GFP_KERNEL);
+-    for (i = 0, freq = 0; i < opp_count; i++, freq++) {
+-        opp = dev_pm_opp_find_freq_ceil(cix_aipu_priv->opp_pmdomain, &freq);
+-        if (IS_ERR(opp))
+-            break;
+-        dev_pm_opp_put(opp);
+-        profile->freq_table[i] = freq;
+-
+-        /* Add opps to dev, since register devfreq device as dev */
+-        ret = dev_pm_opp_add(dev, freq, 0);
+-        if (ret) {
+-            dev_err(dev, "Failed to add opp %lu Hz", freq);
+-            while (i-- > 0) {
+-                dev_pm_opp_remove(dev, profile->freq_table[i]);
+-            }
+-            ret = -ENODEV;
+-            goto free_table;
+-        }
+-    }
+-
+-    profile->max_state = i;
+-    profile->polling_ms = 50;
+-    profile->target = sky1_npu_devfreq_target;
+-    profile->get_dev_status = sky1_npu_devfreq_get_dev_status;
+-    profile->get_cur_freq = sky1_npu_devfreq_get_cur_freq;
+-
+-    cix_aipu_priv->devfreq = devm_devfreq_add_device(dev, profile, DEVFREQ_GOV_USERSPACE, NULL);
+-    if (IS_ERR(cix_aipu_priv->devfreq)) {
+-        dev_err(dev, "Failed to add devfreq device");
+-        ret = PTR_ERR(cix_aipu_priv->devfreq);
+-        goto remove_table;
+-    }
+-
+-    ret = devm_devfreq_register_opp_notifier(dev, cix_aipu_priv->devfreq);
+-    if (ret < 0) {
+-        dev_err(dev, "Failed to register opp notifier");
+-        goto remove_device;
+-    }
+-
+-    return ret;
++	ret = devm_devfreq_register_opp_notifier(dev, priv->devfreq);
++	if (ret < 0) {
++		dev_err(dev, "Failed to register opp notifier");
++		goto remove_device;
++	}
++
++	return 0;
+ 
+ remove_device:
+-    devm_devfreq_remove_device(dev, cix_aipu_priv->devfreq);
+-    cix_aipu_priv->devfreq = NULL;
++	devm_devfreq_remove_device(dev, priv->devfreq);
++	priv->devfreq = NULL;
+ remove_table:
+-    dev_pm_opp_remove_table(dev);
+-    profile->max_state = 0;
++	dev_pm_opp_remove_table(dev);
++	profile->max_state = 0;
+ free_table:
+-    kfree(profile->freq_table);
+-    profile->freq_table = NULL;
++	kfree(profile->freq_table);
++	profile->freq_table = NULL;
+ unlink_opp:
+-    device_link_del(cix_aipu_priv->opp_dl);
+-    cix_aipu_priv->opp_dl = NULL;
++	device_link_del(priv->opp_dl);
++	priv->opp_dl = NULL;
+ detach_opp:
+-    dev_pm_domain_detach(cix_aipu_priv->opp_pmdomain, true);
++	dev_pm_domain_detach(priv->opp_pmdomain, true);
++	priv->opp_pmdomain = NULL;
+ 
+-    return ret;
++	return ret;
+ }
+ 
+-static int sky1_npu_devfreq_remove(struct device *dev, struct cix_aipu_priv *cix_aipu_priv)
++static void sky1_npu_devfreq_remove(struct device *dev, struct cix_aipu_priv *priv)
+ {
+-    int i = 0;
+-    int opp_count;
+-    struct devfreq_dev_profile *profile;
+-
+-    profile = &(cix_aipu_priv->devfreq_profile);
+-    opp_count = dev_pm_opp_get_opp_count(cix_aipu_priv->opp_pmdomain);
+-
+-    if (cix_aipu_priv->devfreq) {
+-        devm_devfreq_unregister_opp_notifier(dev, cix_aipu_priv->devfreq);
+-        devm_devfreq_remove_device(dev, cix_aipu_priv->devfreq);
+-        devm_kfree(dev, cix_aipu_priv->devfreq->data);
+-        cix_aipu_priv->devfreq = NULL;
+-    }
++	struct devfreq_dev_profile *profile = &priv->devfreq_profile;
++	int i = 0;
+ 
+-    for (i = 0; i < opp_count; i++) {
+-        if (profile->freq_table[i]) {
+-            dev_pm_opp_remove(dev, profile->freq_table[i]);
+-        }
+-    }
++	if (!priv->opp_pmdomain)
++		return;
++
++	if (priv->devfreq) {
++		devm_devfreq_unregister_opp_notifier(dev, priv->devfreq);
++		devm_devfreq_remove_device(dev, priv->devfreq);
++		/*
++		 * L'original faisait ici devm_kfree(dev, devfreq->data) APRÈS
++		 * la suppression du devfreq (use-after-free) : data == NULL
++		 * (passé à devm_devfreq_add_device), rien à libérer.
++		 */
++		priv->devfreq = NULL;
++	}
+ 
+-    dev_pm_opp_remove_table(dev);
+-    cix_aipu_priv->devfreq_profile.max_state = 0;
+-    kfree(cix_aipu_priv->devfreq_profile.freq_table);
++	for (i = 0; profile->freq_table && i < profile->max_state; i++) {
++		if (profile->freq_table[i])
++			dev_pm_opp_remove(dev, profile->freq_table[i]);
++	}
+ 
+-    if (cix_aipu_priv->opp_dl)
+-        device_link_del(cix_aipu_priv->opp_dl);
+-    dev_pm_domain_detach(cix_aipu_priv->opp_pmdomain, true);
++	dev_pm_opp_remove_table(dev);
++	profile->max_state = 0;
++	kfree(profile->freq_table);
++	profile->freq_table = NULL;
+ 
+-    remove_debugfs_dir("genpd:3:14260000.aipu");
++	if (priv->opp_dl)
++		device_link_del(priv->opp_dl);
++	priv->opp_dl = NULL;
++	dev_pm_domain_detach(priv->opp_pmdomain, true);
++	priv->opp_pmdomain = NULL;
+ 
+-    return 0;
++	remove_debugfs_dir("genpd:3:14260000.aipu");
+ }
+ #endif /* CONFIG_ENABLE_DEVFREQ */
++
++/*
++ * Réveil synchrone utilisé par sysfs (aipu_common.c).
++ * pm_runtime_resume_and_get() : en cas d'échec AUCUNE référence n'est
++ * conservée (pm_runtime_get_sync() de l'original en laissait une -> le NPU
++ * ne se mettait plus jamais en veille après une erreur).
++ */
+ int sky1_npu_pm_runtime_get_sync(struct device *dev)
+ {
+-#ifdef CONFIG_PM
+-	int ret = 0;
+-
+-	ret = pm_runtime_get_sync(dev);
+-	if (ret < 0) {
+-		dev_info(dev, "PM runtime get sync failed! ret = %d", ret);
+-		return ret;
+-	}
++	int ret = pm_runtime_resume_and_get(dev);
+ 
++	if (ret < 0)
++		dev_err(dev, "PM runtime resume failed: %d\n", ret);
+ 	return ret;
+-#else /* !CONFIG_PM  */
+-	return 0;
+-#endif /* CONFIG_PM */
+ }
+ 
+ int sky1_npu_pm_runtime_put(struct device *dev)
+ {
+-#ifdef CONFIG_PM
+-	int ret = 0;
+-
+ 	pm_runtime_put(dev);
+-	ret = 0;
+-	/*ret = pm_runtime_put(dev);*/
+-	if (ret < 0)
+-		dev_err(dev, "PM runtime put failed! ret=%d", ret);
+-
+-	return ret;
+-#else /* !CONFIG_PM  */
+ 	return 0;
+-#endif /* CONFIG_PM */
+ }
+ 
+-static int sky1_npu_attach_pd(struct device *dev, struct aipu_soc *soc)
+-{
+-	int i = 0;
+-	struct device_link *link;
++/* ---------------------------------------------------------------- DT */
+ 
+-	for (i = 0; i < CIX_NPU_PD_NUM; i++) {
+-		dev_dbg(dev, "%s\n", cix_npu_pd_names[i]);
++static void sky1_npu_detach_pd_dt(struct cix_aipu_priv *priv)
++{
++	int i;
++
++	/* liens supprimés AVANT le détachement (sinon lien vers un fantôme) */
++	for (i = priv->pd_cnt - 1; i >= 0; i--) {
++		if (priv->pd_link[i])
++			device_link_del(priv->pd_link[i]);
++		priv->pd_link[i] = NULL;
++		if (!IS_ERR_OR_NULL(priv->pd_core[i]))
++			dev_pm_domain_detach(priv->pd_core[i], true);
++		priv->pd_core[i] = NULL;
++	}
++	priv->pd_cnt = 0;
++}
+ 
+-		cix_aipu_priv->pd_core[i] = dev_pm_domain_attach_by_name(dev, cix_npu_pd_names[i]);
+-		if (IS_ERR(cix_aipu_priv->pd_core[i])) {
+-			dev_err(dev, "failed to get pd %s\n", cix_npu_pd_names[i]);
+-			return PTR_ERR(cix_aipu_priv->pd_core[i]);
++static int sky1_npu_attach_pd_dt(struct device *dev, struct cix_aipu_priv *priv)
++{
++	struct device *pd;
++	int i;
++
++	for (i = 0; i < cix_npu_pd_num; i++) {
++		pd = dev_pm_domain_attach_by_name(dev, cix_npu_pd_names[i]);
++		if (IS_ERR(pd)) {
++			/* -EPROBE_DEFER notamment : propager tel quel */
++			dev_err_probe(dev, PTR_ERR(pd), "failed to get pd %s\n",
++				      cix_npu_pd_names[i]);
++			sky1_npu_detach_pd_dt(priv);
++			return PTR_ERR(pd);
+ 		}
++		if (!pd) {
++			/*
++			 * NULL : pas de "power-domain-names" correspondant. Un
++			 * domaine unique est alors attaché automatiquement par le
++			 * cœur ; l'original appelait device_link_add(dev, NULL).
++			 */
++			dev_info(dev, "no power domain '%s' in DT\n", cix_npu_pd_names[i]);
++			break;
++		}
++
++		priv->pd_core[i] = pd;
++		priv->pd_cnt = i + 1;
+ 
+-		link = device_link_add(dev, cix_aipu_priv->pd_core[i],
+-				DL_FLAG_STATELESS |
+-				DL_FLAG_PM_RUNTIME |
+-				DL_FLAG_RPM_ACTIVE);
+-		if (!link) {
+-			dev_err(dev, "Failed to add device_link to npu pd.\n");
++		priv->pd_link[i] = device_link_add(dev, pd, DL_FLAG_STATELESS |
++						   DL_FLAG_PM_RUNTIME | DL_FLAG_RPM_ACTIVE);
++		if (!priv->pd_link[i]) {
++			dev_err(dev, "Failed to add device_link to npu pd %s\n",
++				cix_npu_pd_names[i]);
++			sky1_npu_detach_pd_dt(priv);
+ 			return -EINVAL;
+ 		}
+ 	}
+@@ -305,21 +329,120 @@ static int sky1_npu_attach_pd(struct device *dev, struct aipu_soc *soc)
+ 	return 0;
+ }
+ 
+-static int sky1_npu_detach_pd(struct device *dev, struct aipu_soc *soc)
++/* -------------------------------------------------------------- ACPI */
++
++#ifdef CONFIG_ACPI
++static void sky1_npu_release_acpi_cores(struct cix_aipu_priv *priv)
+ {
+-	dev_dbg(dev, "%s\n", __func__);
++	int i;
++
++	for (i = priv->pd_cnt - 1; i >= 0; i--) {
++		if (!priv->pd_core[i])
++			continue;
++		pm_runtime_disable(priv->pd_core[i]);
++		dev_pm_domain_detach(priv->pd_core[i], true);
++		/* référence prise par bus_find_device_by_fwnode() */
++		put_device(priv->pd_core[i]);
++		priv->pd_core[i] = NULL;
++	}
++	priv->pd_cnt = 0;
++}
++
++static int sky1_npu_find_acpi_cores(struct device *dev, struct cix_aipu_priv *priv)
++{
++	struct fwnode_handle *child;
++	struct acpi_device *adev;
++	struct device *core;
++	int ret;
++
++	dev->power.ignore_children = true;
++	priv->acpi_cores = true;
+ 
+-	if (cix_aipu_priv->link)
+-		device_link_del(cix_aipu_priv->link);
++	fwnode_for_each_child_node(dev->fwnode, child) {
++		if (priv->pd_cnt == cix_npu_pd_num) {
++			fwnode_handle_put(child);
++			break;
++		}
++		if (is_acpi_data_node(child))
++			continue;
++
++		adev = to_acpi_device_node(child);
++		if (!adev || strncmp(acpi_device_bid(adev), NPU_CORE_ACPI_NAME_PREFIX,
++				     ACPI_NAMESEG_SIZE - 1))
++			continue;
++
++		core = bus_find_device_by_fwnode(&platform_bus_type, child);
++		if (!core) {
++			/* l'original appelait pm_runtime_enable(NULL) */
++			dev_warn(dev, "ACPI NPU core %s has no platform device\n",
++				 acpi_device_bid(adev));
++			continue;
++		}
++
++		pm_runtime_enable(core);
++		ret = dev_pm_domain_attach(core, true);
++		if (ret < 0)
++			dev_warn(core, "ACPI PM domain attach failed: %d\n", ret);
++		dev_pm_set_driver_flags(core, DPM_FLAG_NO_DIRECT_COMPLETE);
++		if (ACPI_COMPANION(core))
++			ACPI_COMPANION(core)->power.flags.ignore_parent = true;
+ 
+-	for (int i = 0; i < CIX_NPU_PD_NUM; i++) {
+-		dev_dbg(dev, "%s\n", cix_npu_pd_names[i]);
+-		dev_pm_domain_detach(cix_aipu_priv->pd_core[i], true);
++		priv->pd_core[priv->pd_cnt++] = core;
+ 	}
+ 
++	if (priv->pd_cnt < cix_npu_pd_num)
++		dev_warn(dev, "only %d/%d ACPI NPU cores found\n", priv->pd_cnt, cix_npu_pd_num);
++
++	return 0;
++}
++
++/* met sous tension les cœurs ACPI (une référence chacun), rollback sur erreur */
++static int sky1_npu_acpi_cores_get(struct cix_aipu_priv *priv)
++{
++	int i;
++	int ret;
++
++	for (i = 0; i < priv->pd_cnt; i++) {
++		ret = pm_runtime_resume_and_get(priv->pd_core[i]);
++		if (ret < 0) {
++			dev_err(priv->pd_core[i], "NPU core resume failed: %d\n", ret);
++			while (i-- > 0)
++				pm_runtime_put(priv->pd_core[i]);
++			return ret;
++		}
++	}
++	priv->acpi_core_refs = 1;
+ 	return 0;
+ }
+ 
++static void sky1_npu_acpi_cores_put(struct cix_aipu_priv *priv)
++{
++	int i;
++
++	if (!priv->acpi_core_refs)
++		return;
++	for (i = 0; i < priv->pd_cnt; i++)
++		pm_runtime_put(priv->pd_core[i]);
++	priv->acpi_core_refs = 0;
++}
++#else
++static void sky1_npu_release_acpi_cores(struct cix_aipu_priv *priv) { }
++static int sky1_npu_find_acpi_cores(struct device *dev, struct cix_aipu_priv *priv)
++{
++	return -ENODEV;
++}
++static int sky1_npu_acpi_cores_get(struct cix_aipu_priv *priv) { return 0; }
++static void sky1_npu_acpi_cores_put(struct cix_aipu_priv *priv) { }
++#endif /* CONFIG_ACPI */
++
++static void sky1_npu_release_pd(struct cix_aipu_priv *priv)
++{
++	if (priv->acpi_cores)
++		sky1_npu_release_acpi_cores(priv);
++	else
++		sky1_npu_detach_pd_dt(priv);
++}
++
+ static struct aipu_soc_operations sky1_ops = {
+ 	.start_bw_profiling = NULL,
+ 	.stop_bw_profiling = NULL,
+@@ -332,141 +455,137 @@ static struct aipu_soc_operations sky1_ops = {
+ 
+ static int sky1_npu_probe(struct platform_device *pdev)
+ {
+-	int ret;
+-	int i = 0;
++	struct device *dev = &pdev->dev;
++	struct cix_aipu_priv *priv;
+ 	u32 mask = 3;
+-	struct fwnode_handle *child;
++	int ret;
+ 
+-	ret = device_property_read_u32(&pdev->dev, "core_mask", &mask);
+-	if (mask == 0x1)
+-	{
+-		CIX_NPU_PD_NUM = 1;
+-	} else if ((mask == 0x0) || (mask == 0x2)) {
+-		return 0;
++	/* une seule instance supportée (état global partagé avec le cœur) */
++	if (cix_aipu_priv)
++		return -EBUSY;
++
++	/* propriété optionnelle : mask garde sa valeur par défaut si absente */
++	device_property_read_u32(dev, "core_mask", &mask);
++	if (mask == 0x0 || mask == 0x2) {
++		/*
++		 * L'original renvoyait 0 ("sonde réussie") sans rien
++		 * initialiser : remove() déréférençait alors un état NULL.
++		 */
++		dev_info(dev, "NPU disabled by core_mask 0x%x\n", mask);
++		return -ENODEV;
+ 	}
++	cix_npu_pd_num = (mask == 0x1) ? 1 : CIX_NPU_PD_MAX_NUM;
++	dev_info(dev, "%s: NPU core num is %d\n", __func__, cix_npu_pd_num);
+ 
+-	dev_info(&pdev->dev, "%s: NPU core num is %d\n", __func__, CIX_NPU_PD_NUM);
+-
+-	sky1_priv_init(&pdev->dev);
+-
+-	sky1.priv = cix_aipu_priv;
+-	dev_set_drvdata(&pdev->dev, cix_aipu_priv);
+-
+-    if (has_acpi_companion(&pdev->dev)) {
+-#ifdef	CONFIG_ACPI
+-		pdev->dev.power.ignore_children = true;
+-        fwnode_for_each_child_node(pdev->dev.fwnode, child) {
+-            if (is_acpi_data_node(child)) {
+-                continue;
+-            }
+-            if (!strncmp(acpi_device_bid(to_acpi_device_node(child)),
+-                            NPU_CORE_ACPI_NAME_PREFIX, ACPI_NAMESEG_SIZE - 1)) {
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;	/* l'original ignorait cet échec */
+ 
+-				if (i == CIX_NPU_PD_NUM)
+-					break;
++	if (has_acpi_companion(dev))
++		ret = sky1_npu_find_acpi_cores(dev, priv);
++	else
++		ret = sky1_npu_attach_pd_dt(dev, priv);
++	if (ret)
++		return ret;
+ 
+-				cix_aipu_priv->pd_core[i] = bus_find_device_by_fwnode(&platform_bus_type, child);
+-                pm_runtime_enable(cix_aipu_priv->pd_core[i]);
+-				dev_pm_domain_attach(cix_aipu_priv->pd_core[i], true);
+-				dev_pm_set_driver_flags(cix_aipu_priv->pd_core[i], DPM_FLAG_NO_DIRECT_COMPLETE);
+-				ACPI_COMPANION(cix_aipu_priv->pd_core[i])->power.flags.ignore_parent = true;
+-
+-                i++;
+-            }
+-        }
+-#endif
+-    } else {
+-		ret = sky1_npu_attach_pd(&pdev->dev, &sky1);
+-		if (ret) {
+-			dev_err(&pdev->dev, "aipu attach pd failed, ret: %d\n", ret);
+-			return ret;
+-		}
+-    }
++	cix_aipu_priv = priv;
++	sky1.priv = priv;
+ 
+ #ifdef CONFIG_ENABLE_DEVFREQ
+-	ret = sky1_npu_devfreq_init(&pdev->dev, cix_aipu_priv);
++	ret = sky1_npu_devfreq_init(dev, priv);
+ 	if (ret) {
+-		dev_err(&pdev->dev, "aipu devfreq init failed, ret: %d\n", ret);
+-		goto devfreq_init_failed;
++		dev_err(dev, "aipu devfreq init failed, ret: %d\n", ret);
++		goto err_release_pd;
+ 	}
+ #endif
+ 
+-#ifdef CONFIG_PM
+-	pm_runtime_get_noresume(&pdev->dev);
+-	pm_runtime_set_active(&pdev->dev);
+-    pm_runtime_enable(&pdev->dev);
+-#endif /* CONFIG_PM */
+-
+-    if (has_acpi_companion(&pdev->dev)) {
+-		for (i = 0; i < CIX_NPU_PD_NUM; i++) {
+-			ret = pm_runtime_resume_and_get(cix_aipu_priv->pd_core[i]);
+-			if (ret < 0)
+-				goto npu_probe_failed;
+-		}
+-    }
+-
+-    ret = armchina_aipu_probe(pdev, &sky1, &sky1_ops);
+-    if (ret) {
+-		dev_err(&pdev->dev, "aipu real probe failed, ret: %d\n", ret);
+-		goto npu_probe_failed;
++	/*
++	 * Le NPU est considéré actif pendant la sonde ; la référence "noresume"
++	 * empêche toute suspension avant la fin de armchina_aipu_probe().
++	 */
++	pm_runtime_get_noresume(dev);
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++
++	if (priv->acpi_cores) {
++		ret = sky1_npu_acpi_cores_get(priv);
++		if (ret)
++			goto err_pm;
+ 	}
+ 
+-	dev_err(&pdev->dev, "%s: armchina_aipu_probe done\n", __func__); //TODO dbg
+-
+-#ifdef CONFIG_PM
+-    sky1_npu_pm_runtime_put(&pdev->dev);
+-#endif /* CONFIG_PM */
+-
+-    return 0;
++	ret = armchina_aipu_probe(pdev, &sky1, &sky1_ops);
++	if (ret) {
++		dev_err_probe(dev, ret, "aipu real probe failed\n");
++		goto err_cores;
++	}
+ 
+-npu_probe_failed:
+-	pm_runtime_put(&pdev->dev);
++	dev_dbg(dev, "%s: armchina_aipu_probe done\n", __func__);
+ 
+-    if (has_acpi_companion(&pdev->dev)) {
+-		for (i = 0; i < CIX_NPU_PD_NUM; i++) {
+-			pm_runtime_disable(cix_aipu_priv->pd_core[i]);
+-		}
+-	}
+-	pm_runtime_disable(&pdev->dev);
++	/* autorise la mise en veille dès que /dev/aipu n'est plus utilisé */
++	pm_runtime_put(dev);
++	return 0;
+ 
++err_cores:
++	sky1_npu_acpi_cores_put(priv);
++err_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
++	pm_runtime_put_noidle(dev);
+ #ifdef CONFIG_ENABLE_DEVFREQ
+-	sky1_npu_devfreq_remove(&pdev->dev, cix_aipu_priv);
++	sky1_npu_devfreq_remove(dev, priv);
++err_release_pd:
+ #endif
+-
+-devfreq_init_failed:
+-	for (i=0; i < CIX_NPU_PD_NUM; i++) {
+-		dev_pm_domain_detach(cix_aipu_priv->pd_core[i], true);
+-	}
+-
++	sky1_npu_release_pd(priv);
++	sky1.priv = NULL;
++	cix_aipu_priv = NULL;
+ 	return ret;
+ }
+ 
+-// Remplacez : static int sky1_npu_remove(struct platform_device *pdev)
+ static void sky1_npu_remove(struct platform_device *pdev)
+ {
+-	dev_dbg(&pdev->dev, "%s \n", __func__);
++	struct device *dev = &pdev->dev;
++	struct cix_aipu_priv *priv = cix_aipu_priv;
++	int pm_ret;
++
++	dev_dbg(dev, "%s\n", __func__);
++	if (!priv)
++		return;
++
++	/*
++	 * Garder le NPU alimenté pendant le démontage (IRQ, sysfs, workqueue
++	 * de complétion peuvent encore toucher les registres). Sans effet sur
++	 * le démontage si le réveil échoue : on poursuit quand même.
++	 */
++	pm_ret = pm_runtime_resume_and_get(dev);
++	if (pm_ret < 0)
++		dev_warn(dev, "remove: NPU could not be resumed (%d)\n", pm_ret);
++
+ #ifdef CONFIG_ENABLE_DEVFREQ
+-	sky1_npu_devfreq_remove(&pdev->dev, cix_aipu_priv);
++	sky1_npu_devfreq_remove(dev, priv);
+ #endif
+ 
+ 	armchina_aipu_remove(pdev);
+ 
+-	sky1_npu_detach_pd(&pdev->dev, &sky1);
+-
+-#ifdef CONFIG_PM
+-	pm_runtime_disable(&pdev->dev);
+-#endif /* CONFIG_PM */
++	/* référence rendue seulement une fois le PM runtime désactivé */
++	pm_runtime_disable(dev);
++	if (pm_ret >= 0)
++		pm_runtime_put_noidle(dev);
++	if (!pm_runtime_status_suspended(dev)) {
++		/* les cœurs ACPI ne sont tenus que lorsque le NPU est actif */
++		sky1_npu_acpi_cores_put(priv);
++		pm_runtime_set_suspended(dev);
++	}
+ 
+-	//return 0;
++	sky1_npu_release_pd(priv);
++	sky1.priv = NULL;
++	cix_aipu_priv = NULL;
+ }
+ 
+-#ifdef CONFIG_PM
+ static int sky1_npu_runtime_suspend(struct device *dev)
+ {
+-	int ret = 0;
+ 	struct platform_device *pdev = to_platform_device(dev);
+-	pm_message_t state;
+-	state.event = 0;
++	pm_message_t state = { .event = PM_EVENT_AUTO_SUSPEND };
++	int ret;
+ 
+ 	ret = armchina_aipu_suspend(pdev, state);
+ 	if (ret) {
+@@ -474,75 +593,67 @@ static int sky1_npu_runtime_suspend(struct device *dev)
+ 		return ret;
+ 	}
+ 
+-	if (has_acpi_companion(dev)) {
+-		for (int i = 0; i < CIX_NPU_PD_NUM; i++) {
+-			/*ret = pm_runtime_put(cix_aipu_priv->pd_core[i]);*/
+-			pm_runtime_put(cix_aipu_priv->pd_core[i]);
+-			ret = 0;
+-			if (ret < 0) {
+-				dev_err(cix_aipu_priv->pd_core[i], "NPU core PM runtime put failed! ret=%d", ret);
+-				return ret;
+-			}
+-		}
+-	}
++	if (cix_aipu_priv && cix_aipu_priv->acpi_cores)
++		sky1_npu_acpi_cores_put(cix_aipu_priv);
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static int sky1_npu_runtime_resume(struct device *dev)
+ {
+-	int ret;
+ 	struct platform_device *pdev = to_platform_device(dev);
++	int ret;
+ 
+-	if (has_acpi_companion(dev)) {
+-		for (int i = 0; i < CIX_NPU_PD_NUM; i++) {
+-			ret = pm_runtime_get_sync(cix_aipu_priv->pd_core[i]);
+-			if (ret < 0) {
+-				dev_err(cix_aipu_priv->pd_core[i], "NPU core PM runtime get sync failed! ret=%d", ret);
+-				return ret;
+-			}
+-		}
++	if (cix_aipu_priv && cix_aipu_priv->acpi_cores) {
++		/*
++		 * L'original utilisait pm_runtime_get_sync() sans rendre la
++		 * référence en cas d'échec, ni défaire les cœurs déjà réveillés.
++		 */
++		ret = sky1_npu_acpi_cores_get(cix_aipu_priv);
++		if (ret)
++			return ret;
+ 	}
+ 
+-	return armchina_aipu_resume(pdev);
++	ret = armchina_aipu_resume(pdev);
++	if (ret && cix_aipu_priv && cix_aipu_priv->acpi_cores)
++		sky1_npu_acpi_cores_put(cix_aipu_priv);
++
++	return ret;
+ }
+ 
+-static void npu_complete(struct device *dev) {
++static void npu_complete(struct device *dev)
++{
+ 	if (has_acpi_companion(dev))
+ 		pm_request_resume(dev);
+ }
+ 
++/*
++ * Macros modernes (>= 5.17) : plus besoin de #ifdef CONFIG_PM, le
++ * compilateur élimine les callbacks inutilisés via pm_ptr().
++ */
+ static const struct dev_pm_ops cix_sky1_npu_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+-	SET_RUNTIME_PM_OPS(sky1_npu_runtime_suspend, sky1_npu_runtime_resume, NULL)
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
++	RUNTIME_PM_OPS(sky1_npu_runtime_suspend, sky1_npu_runtime_resume, NULL)
+ 	.complete = npu_complete,
+ };
+-#endif /* CONFIG_PM */
+ 
+-#ifdef CONFIG_OF
+ static const struct of_device_id aipu_of_match[] = {
+-	{
+-		.compatible = "armchina,zhouyi-v1",
+-	},
+-	{
+-		.compatible = "armchina,zhouyi-v2",
+-	},
+-	{
+-		.compatible = "armchina,zhouyi-v3",
+-	},
+-	{
+-		.compatible = "armchina,zhouyi",
+-	},
++	{ .compatible = "armchina,zhouyi-v1", },
++	{ .compatible = "armchina,zhouyi-v2", },
++	{ .compatible = "armchina,zhouyi-v3", },
++	{ .compatible = "armchina,zhouyi", },
+ 	{ }
+ };
+-
+ MODULE_DEVICE_TABLE(of, aipu_of_match);
+-#endif
+ 
++/*
++ * Table ACPI hors de tout #ifdef CONFIG_OF : dans l'original, un noyau
++ * ACPI sans CONFIG_OF n'enregistrait aucune table de correspondance.
++ */
+ static const struct acpi_device_id aipu_acpi_match[] = {
+-							{ .id = "CIXH4000", .driver_data = 0 },
+-							{ /* sentinel */ } };
+-
++	{ .id = "CIXH4000", .driver_data = 0 },
++	{ /* sentinel */ }
++};
+ MODULE_DEVICE_TABLE(acpi, aipu_acpi_match);
+ 
+ static struct platform_driver aipu_platform_driver = {
+@@ -550,16 +661,14 @@ static struct platform_driver aipu_platform_driver = {
+ 	.remove = sky1_npu_remove,
+ 	.driver = {
+ 		.name = "armchina",
+-		.owner = THIS_MODULE,
+-#ifdef CONFIG_PM
+-		.pm = &cix_sky1_npu_pm_ops,
+-#endif /* CONFIG_PM */
+-#ifdef CONFIG_OF
+-		.of_match_table = of_match_ptr(aipu_of_match),
+-		.acpi_match_table = ACPI_PTR(aipu_acpi_match)
+-#endif
++		.pm = pm_ptr(&cix_sky1_npu_pm_ops),
++		.of_match_table = aipu_of_match,
++		.acpi_match_table = ACPI_PTR(aipu_acpi_match),
+ 	},
+ };
+ 
+ module_platform_driver(aipu_platform_driver);
+-MODULE_LICENSE("GPL v2");
++MODULE_DESCRIPTION("ArmChina Zhouyi V3 NPU driver for CIX SKY1 / CD8180 (Orange Pi 6 Plus)");
++MODULE_AUTHOR("Cix Technology Group Co., Ltd.");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:armchina");
+diff --git a/driver/armchina-npu/zhouyi/v3.c b/driver/armchina-npu/zhouyi/v3.c
+index 8ea0190..3664814 100755
+--- a/driver/armchina-npu/zhouyi/v3.c
++++ b/driver/armchina-npu/zhouyi/v3.c
+@@ -324,8 +324,13 @@ static int partition_upper_half(struct aipu_partition *partition)
+ 			break;
+ 	}
+ 
++	/*
++	 * Rien en attente pour ce NPU : IRQ_NONE (et non IRQ_HANDLED comme
++	 * l'original). Indispensable sur une ligne IRQF_SHARED pour que le
++	 * noyau puisse détecter une IRQ orpheline au lieu de la masquer.
++	 */
+ 	if (!IS_IRQ_TO_HANDLE(status))
+-		return IRQ_HANDLED;
++		return IRQ_NONE;
+ 
+ 	sig_num = GET_IRQ_SIGNAL_NUM(aipu_read32(&aipu->reg, CMD_POOL_IRQ_SIG_REG(partition->id)));
+ 	info.tail_tcbp = aipu_read32(&aipu->reg, CMD_POOL_INTR_TCB_PTR_REG(partition->id));
+@@ -378,13 +383,18 @@ static int partition_upper_half(struct aipu_partition *partition)
+ static int zhouyi_v3_upper_half(void *data)
+ {
+ 	struct aipu_partition *partition = (struct aipu_partition *)data;
+-	struct aipu_priv *aipu = partition->priv;
++	struct aipu_priv *aipu = partition ? partition->priv : NULL;
++	irqreturn_t ret = IRQ_NONE;
+ 	int iter = 0;
+ 
++	if (unlikely(!aipu))
++		return IRQ_NONE;
++
++	/* IRQ_HANDLED dès qu'au moins une partition avait un événement */
+ 	for (iter = 0; iter < aipu->partition_cnt; iter++)
+-		partition_upper_half(&aipu->partitions[iter]);
++		ret |= partition_upper_half(&aipu->partitions[iter]);
+ 
+-	return IRQ_HANDLED;
++	return ret;
+ }
+ 
+ static void zhouyi_v3_bottom_half(void *data)
+diff --git a/driver/armchina-npu/zhouyi/v3_priv.c b/driver/armchina-npu/zhouyi/v3_priv.c
+index 8fdfa95..5457664 100755
+--- a/driver/armchina-npu/zhouyi/v3_priv.c
++++ b/driver/armchina-npu/zhouyi/v3_priv.c
+@@ -43,6 +43,12 @@ static int init_aipu_partition(struct aipu_partition *partition, u32 *clusters,
+ 	/* get clusters of this partition */
+ 	for (iter = 0; iter < tot_cluster; iter++) {
+ 		if (partition->id == clusters[2 * iter + 1]) {
++			/* clusters[] a MAX_CLUSTER_NUM entrées : DT/ACPI non fiable */
++			if (cluster_cnt >= ARRAY_SIZE(partition->clusters)) {
++				dev_err(partition->dev, "too many clusters in partition %d\n",
++					partition->id);
++				return -EINVAL;
++			}
+ 			cluster_cnt++;
+ 			partition->clusters[cluster_cnt - 1].id = clusters[2 * iter];
+ 			val = aipu_read32(partition->reg, CLUSTER_CONFIG_REG(clusters[2 * iter]));
+@@ -111,52 +117,89 @@ static struct aipu_partition *v3_create_partitions(struct aipu_priv *aipu,
+ 	}
+ 
+ 	cluster_cnt = ret >> 1;
+-	WARN_ON(!cluster_cnt);
++	/*
++	 * L'original se contentait de WARN_ON() puis débordait
++	 * partition->clusters[8] : on rejette une table invalide.
++	 */
++	if (!cluster_cnt || cluster_cnt > MAX_CLUSTER_NUM) {
++		dev_err(&p_dev->dev, "invalid cluster count %u (max %d)\n",
++			cluster_cnt, MAX_CLUSTER_NUM);
++		return ERR_PTR(-EINVAL);
++	}
+ 
+-	cluster_arr = devm_kzalloc(&p_dev->dev, cluster_cnt * 2 * sizeof(u32), GFP_KERNEL);
++	cluster_arr = devm_kcalloc(&p_dev->dev, cluster_cnt * 2, sizeof(u32), GFP_KERNEL);
++	if (!cluster_arr)
++		return ERR_PTR(-ENOMEM);
+ 
+ 	if (device_property_read_u32_array(&p_dev->dev, "cluster-partition", cluster_arr,
+ 			cluster_cnt * 2)) {
+-		dev_err(&p_dev->dev, "check your dts or acpi table: read cluster-partition failed");
+-		return ERR_PTR(-EINVAL);
++		/*
++		 * Propriété absente : configuration par défaut annoncée plus haut
++		 * (cluster 0 -> partition 0, tableau déjà à zéro). L'original
++		 * échouait ici malgré le message "use the default config".
++		 */
++		if (device_property_present(&p_dev->dev, "cluster-partition")) {
++			dev_err(&p_dev->dev, "check your dts or acpi table: read cluster-partition failed");
++			devm_kfree(&p_dev->dev, cluster_arr);
++			return ERR_PTR(-EINVAL);
++		}
+ 	}
+ 
+ 	for (iter = 0; iter < cluster_cnt; iter++) {
++		if (cluster_arr[2 * iter + 1] >= MAX_CLUSTER_NUM) {
++			dev_err(&p_dev->dev, "invalid partition id %u\n", cluster_arr[2 * iter + 1]);
++			devm_kfree(&p_dev->dev, cluster_arr);
++			return ERR_PTR(-EINVAL);
++		}
+ 		if (cluster_arr[2 * iter + 1] > (partition_cnt - 1))
+ 			partition_cnt = cluster_arr[2 * iter + 1] + 1;
+ 	}
+ 
+-	partitions = devm_kzalloc(&p_dev->dev, sizeof(*partitions) * partition_cnt, GFP_KERNEL);
+-	if (!partitions)
++	partitions = devm_kcalloc(&p_dev->dev, partition_cnt, sizeof(*partitions), GFP_KERNEL);
++	if (!partitions) {
++		devm_kfree(&p_dev->dev, cluster_arr);
+ 		return ERR_PTR(-ENOMEM);
++	}
+ 
+ 	/* register base and interrupt are shared among all partitions */
+ 	/* do this before calling init_aipu_partition() */
+ 	ret = aipu_common_init_reg_irq(p_dev, &partitions[0], &aipu->reg, &aipu->irq_obj);
+-	if (ret)
+-		return ERR_PTR(ret);
++	if (ret) {
++		devm_kfree(&p_dev->dev, partitions);
++		partitions = ERR_PTR(ret);
++		goto finish;
++	}
+ 
+ 	/* global soft-reset before per partition config */
+ 	ret = aipu->ops->global_soft_reset(aipu);
+ 	if (ret) {
+ 		dev_err(&p_dev->dev, "[init partition] global soft reset failed");
+-		return ERR_PTR(ret);
++		goto init_partition_fail;
+ 	}
+ 
+ 	build_info = aipu_read32(&aipu->reg, TSM_BUILD_INFO_REG);
+ 	aipu->max_partition_cnt = GET_MAX_PARTITION_NUM(build_info);
+ 	aipu->max_cmd_pool_cnt = GET_MAX_CMD_POOL_NUM(build_info);
+ 
+-	WARN_ON(partition_cnt > aipu->max_partition_cnt);
+-	WARN_ON(partition_cnt > aipu->max_cmd_pool_cnt);
+-	WARN_ON(cluster_cnt > MAX_CLUSTER_NUM);
++	/*
++	 * Simple avertissement (comme l'original, mais sans trace de pile
++	 * WARN_ON) : pools[] et partitions[] sont dimensionnés sur
++	 * partition_cnt, donc aucun accès hors bornes n'en résulte, et
++	 * l'encodage exact du champ "cmd pool" (n ou n-1) n'est pas documenté :
++	 * refuser la sonde risquerait de casser une carte fonctionnelle.
++	 */
++	if (partition_cnt > (u32)aipu->max_partition_cnt ||
++	    partition_cnt > (u32)aipu->max_cmd_pool_cnt)
++		dev_warn(&p_dev->dev, "partition count %u above hw limits (%d/%d)\n",
++			 partition_cnt, aipu->max_partition_cnt, aipu->max_cmd_pool_cnt);
+ 
+ 	/* check if clusters are all present after reg init */
+ 	for (iter = 0; iter < cluster_cnt; iter++) {
+ 		if (!IS_CLUSTER_PRESENT(aipu_read32(&aipu->reg, CLUSTER_CONFIG_REG(iter)))) {
+ 			dev_err(&p_dev->dev,
+ 				"AIPU cluster #%d was not found but registered in dts\n", iter);
+-			return ERR_PTR(-EINVAL);
++			ret = -EINVAL;
++			goto init_partition_fail;
+ 		}
+ 	}
+ 
+@@ -169,15 +212,22 @@ static struct aipu_partition *v3_create_partitions(struct aipu_priv *aipu,
+ 			goto init_partition_fail;
+ 	}
+ 
+-	aipu->partitions = partitions;
++	/* pools/idle_bmap avant publication : l'IRQ peut les utiliser */
++	ret = aipu_job_manager_set_partitions_info(&aipu->job_manager, partition_cnt,
++						   partitions);
++	if (ret)
++		goto init_partition_fail;
++
+ 	aipu->partition_cnt = partition_cnt;
+ 	aipu->cluster_cnt = cluster_cnt;
+-	aipu_job_manager_set_partitions_info(&aipu->job_manager, aipu->partition_cnt,
+-					     aipu->partitions);
++	/* publication en dernier (lue sans verrou par l'IRQ et aipu_open) */
++	smp_store_release(&aipu->partitions, partitions);
+ 	partitions[0].ops->print_hw_id_info(&partitions[0]);
+ 	goto finish;
+ 
+ init_partition_fail:
++	for (iter = 0; iter < partition_cnt; iter++)
++		aipu_common_destroy_attr(&p_dev->dev, &partitions[iter].reg_attr);
+ 	aipu_destroy_irq_object(aipu->irq_obj);
+ 	aipu->irq_obj = NULL;
+ 	deinit_aipu_ioregion(&aipu->reg);
+@@ -196,19 +246,29 @@ static void v3_destroy_partitions(struct aipu_priv *aipu)
+ {
+ 	int i = 0;
+ 
+-	if (aipu) {
+-		if (aipu->irq_obj)
+-			aipu_destroy_irq_object(aipu->irq_obj);
+-		aipu->irq_obj = NULL;
+-		if (aipu->reg.kern)
+-			deinit_aipu_ioregion(&aipu->reg);
+-		aipu->reg.kern = NULL;
+-		aipu->reg.phys = 0;
+-		aipu->reg.size = 0;
+-		for (i = 0; i < aipu->partition_cnt; i++)
+-			aipu_common_destroy_attr(aipu->partitions[i].dev,
+-						 &aipu->partitions[i].reg_attr);
+-	}
++	if (!aipu)
++		return;
++
++	/*
++	 * Ordre corrigé : retirer d'abord les attributs sysfs (qui lisent les
++	 * registres), puis l'IRQ, et seulement ensuite démapper les registres.
++	 * L'original démappait avant de retirer "ext_registers".
++	 */
++	for (i = 0; aipu->partitions && i < aipu->partition_cnt; i++)
++		aipu_common_destroy_attr(aipu->partitions[i].dev,
++					 &aipu->partitions[i].reg_attr);
++
++	if (aipu->irq_obj)
++		aipu_destroy_irq_object(aipu->irq_obj);
++	aipu->irq_obj = NULL;
++	if (aipu->reg.kern)
++		deinit_aipu_ioregion(&aipu->reg);
++	aipu->reg.kern = NULL;
++	aipu->reg.phys = 0;
++	aipu->reg.size = 0;
++
++	WRITE_ONCE(aipu->partitions, NULL);
++	aipu->partition_cnt = 0;
+ }
+ 
+ static int v3_global_soft_reset(struct aipu_priv *aipu)
+@@ -223,7 +283,7 @@ static int zhouyi_v3_read_cluster_status(struct aipu_priv *aipu, struct aipu_clu
+ 	if (unlikely(!status))
+ 		return -EINVAL;
+ 
+-	if (unlikely(!aipu))
++	if (unlikely(!aipu || !aipu->partitions))
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&aipu->partitions[0].page_lock);
+diff --git a/driver/dkms.conf b/driver/dkms.conf
+index 8f2df46..4be273b 100644
+--- a/driver/dkms.conf
++++ b/driver/dkms.conf
+@@ -1,8 +1,13 @@
+ # DKMS configuration — ArmChina Zhouyi V3 NPU (aipu.ko)
+-# Cible : Orange Pi 6 Plus, SoC CIX CD8180 (SKY1), Ubuntu 26.04 LTS aarch64
++# Cible : Orange Pi 6 Plus, SoC CIX CD8180 (SKY1), Ubuntu 26.04 LTS aarch64, noyau 7.x
++#
++# Installé dans /usr/src/aipu-<version>/ par le paquet aipu-dkms
++# (packaging/build-deb.sh) ou par "sudo make -f npu.mk dkms".
+ 
+ PACKAGE_NAME="aipu"
+-PACKAGE_VERSION="6.0.1"
++# 6.0.2 : corrections noyau 7.x (cookie IOMMU, MAX_ORDER, IRQF_ONESHOT,
++# verrouillage IRQ, validation des ioctl). Garder aligné sur debian/changelog.
++PACKAGE_VERSION="6.0.2"
+ 
+ # --- Options de build (réellement transmises à make via MAKE[0]) -------------
+ AIPU_KMD_VERSION="BUILD_ZHOUYI_V3"
+@@ -13,7 +18,8 @@ AIPU_KMD_VERSION_STRING="5.11.0"
+ # DVFS : exige scmi_device_*() du noyau vendeur CIX, absent du noyau Ubuntu.
+ # Passer à "y" uniquement sur noyau CIX (vérifier : grep scmi_device_set_freq Module.symvers).
+ AIPU_NPU_DEVFREQ="n"
+-# Passer à "y" si insmod provoque un oops dans reserve_iova().
++# "y" : ne pas réserver les fenêtres IOVA interdites ; le pilote se replie
++# alors sur une limite DMA de 3 Go (sûr, mais espace d'adressage réduit).
+ AIPU_SKIP_IOVA_RESERVE="n"
+ 
+ # --- Module -----------------------------------------------------------------
+diff --git a/npu.mk b/npu.mk
+index 1c10f6b..929d1ed 100755
+--- a/npu.mk
++++ b/npu.mk
+@@ -27,6 +27,7 @@
+ #   sudo make -f npu.mk headers_install   install the UAPI header for the UMD
+ #   sudo make -f npu.mk dkms       register/build/install through DKMS
+ #   make -f npu.mk clean
++#   make -f npu.mk deb             build the DKMS .deb package into $(NPU_OUT)
+ #
+ # Cross build from x86_64:
+ #   make -f npu.mk KDIR=/path/to/linux-7.0 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+@@ -34,7 +35,17 @@
+ NPU_MK_DIR   := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+ 
+ # ---------------------------------------------------------------- paths
+-KVER         ?= $(shell uname -r)
++# KVER : déduit de KDIR quand KDIR est fourni (compilation croisée ou noyau
++# différent du noyau courant). L'original prenait toujours "uname -r" :
++# "make install KDIR=..." installait alors dans /lib/modules du mauvais noyau.
++ifeq ($(origin KVER),undefined)
++ifneq ($(origin KDIR),undefined)
++KVER := $(shell cat $(KDIR)/include/config/kernel.release 2>/dev/null)
++endif
++endif
++ifeq ($(strip $(KVER)),)
++KVER := $(shell uname -r)
++endif
+ KDIR         ?= /lib/modules/$(KVER)/build
+ NPU_SRC_PATH ?= $(NPU_MK_DIR)/driver
+ NPU_OUT      ?= $(NPU_MK_DIR)/out
+@@ -89,7 +100,7 @@ DKMS_VERSION := $(shell sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' $(NPU_SRC_PATH
+ 
+ .DEFAULT_GOAL := npu
+ .PHONY: npu all check install uninstall load unload headers_install \
+-	headers_uninstall dkms dkms-remove clean
++	headers_uninstall dkms dkms-remove clean deb
+ 
+ all: npu
+ 
+@@ -122,7 +133,7 @@ npu: check
+ 	$(MAKE) -C $(NPU_SRC_PATH) $(NPU_MAKE_ARGS) modules
+ 	@mkdir -p $(NPU_OUT)
+ 	cp -f $(NPU_SRC_PATH)/aipu.ko $(NPU_OUT)/
+-	@nm $(NPU_OUT)/aipu.ko 2>/dev/null | grep -q ' init_module$$' || \
++	@$(CROSS_COMPILE)nm $(NPU_OUT)/aipu.ko 2>/dev/null | grep -q ' init_module$$' || \
+ 		{ echo "npu: aipu.ko has no init_module, build is broken"; exit 1; }
+ 	@echo "npu: built $(NPU_OUT)/aipu.ko"
+ 
+@@ -179,3 +190,10 @@ dkms:
+ dkms-remove:
+ 	-dkms remove -m $(DKMS_NAME) -v $(DKMS_VERSION) --all
+ 	rm -rf /usr/src/$(DKMS_NAME)-$(DKMS_VERSION)
++
++# ---------------------------------------------------------------- Debian
++# Paquet DKMS (architecture "all") : recompilé automatiquement pour chaque
++# noyau installé, signé avec la clé MOK DKMS si Secure Boot est actif.
++#   make -f npu.mk deb            -> out/aipu-dkms_<version>_all.deb
++deb:
++	$(NPU_MK_DIR)/packaging/build-deb.sh --output $(NPU_OUT)
+diff --git a/packaging/60-aipu.rules b/packaging/60-aipu.rules
+new file mode 100644
+index 0000000..bc24939
+--- /dev/null
++++ b/packaging/60-aipu.rules
+@@ -0,0 +1,8 @@
++# /usr/lib/udev/rules.d/60-aipu.rules — paquet aipu-dkms
++#
++# Nœud /dev/aipu du NPU ArmChina Zhouyi V3 (CIX SKY1 / CD8180).
++# Le pilote crée le nœud en 0660 (et non plus 0666) : seuls root, le groupe
++# "render" (convention Ubuntu pour les accélérateurs GPU/NPU) et l'utilisateur
++# de la session locale active (ACL "uaccess" posée par systemd-logind) y
++# accèdent. Pour un service système : usermod -aG render <compte>.
++SUBSYSTEM=="misc", KERNEL=="aipu", GROUP="render", MODE="0660", TAG+="uaccess"
+diff --git a/packaging/build-deb.sh b/packaging/build-deb.sh
+new file mode 100755
+index 0000000..60ee360
+--- /dev/null
++++ b/packaging/build-deb.sh
+@@ -0,0 +1,300 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: GPL-2.0
++#
++# build-deb.sh — construit les paquets Debian du pilote NPU ArmChina Zhouyi V3
++# pour CIX SKY1 / CD8180 (Orange Pi 6 Plus, Ubuntu 26.04 LTS aarch64).
++#
++# Deux modes :
++#
++#   1) DKMS (défaut, recommandé)            -> aipu-dkms_<ver>-<rev>_all.deb
++#      Contient les sources dans /usr/src/aipu-<ver>/ ; DKMS recompile le
++#      module à chaque mise à jour du noyau et le signe avec la clé MOK
++#      DKMS si Secure Boot est actif. Indépendant de l'architecture de
++#      la machine qui construit le paquet (aucune compilation ici).
++#
++#   2) Module précompilé (--kmod)           -> aipu-modules-<kver>_<ver>-<rev>_arm64.deb
++#      Pour une carte sans en-têtes noyau : le module est compilé ici
++#      contre KDIR (natif sur la carte, ou croisé) et lié à CE noyau.
++#
++# Choix d'architecture :
++#   - dpkg-deb --root-owner-group au lieu de debhelper : aucun paquet de
++#     build lourd requis sur la carte, construction reproductible
++#     (SOURCE_DATE_EPOCH, tri des fichiers) ;
++#   - les scripts mainteneur sont des fichiers versionnés (packaging/debian)
++#     et non des chaînes dans ce script : plus lisibles et vérifiables ;
++#   - en mode DKMS on délègue à /usr/lib/dkms/common.postinst (même
++#     logique que dh_dkms) pour couvrir tous les noyaux installés.
++#
++# Usage :
++#   packaging/build-deb.sh [--output DIR] [--revision N]
++#   packaging/build-deb.sh --kmod --kdir /lib/modules/$(uname -r)/build [--output DIR]
++#   packaging/build-deb.sh --kmod --kdir ~/linux-7.0 --cross aarch64-linux-gnu-
++#
++# Variables d'environnement : DEB_MAINTAINER="Nom <mail>", SOURCE_DATE_EPOCH.
++
++set -euo pipefail
++umask 022
++
++# ------------------------------------------------------------------ chemins
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++TOP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
++DRV_DIR="${TOP_DIR}/driver"
++UAPI_HDR="${DRV_DIR}/armchina-npu/include/armchina_aipu.h"
++
++OUTPUT_DIR="${TOP_DIR}/out"
++REVISION="1"
++MODE="dkms"
++KDIR=""
++CROSS=""
++
++die()  { echo "build-deb: ERREUR: $*" >&2; exit 1; }
++info() { echo "build-deb: $*"; }
++
++usage() {
++	sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed -e '/^set -euo/d' -e 's/^# \{0,1\}//'
++	exit "${1:-0}"
++}
++
++# ------------------------------------------------------------- arguments
++while [[ $# -gt 0 ]]; do
++	case "$1" in
++	--output)   OUTPUT_DIR="${2:?--output requiert un répertoire}"; shift 2 ;;
++	--revision) REVISION="${2:?--revision requiert une valeur}"; shift 2 ;;
++	--kmod)     MODE="kmod"; shift ;;
++	--kdir)     KDIR="${2:?--kdir requiert un chemin}"; shift 2 ;;
++	--cross)    CROSS="${2:?--cross requiert un préfixe}"; shift 2 ;;
++	-h|--help)  usage 0 ;;
++	*)          echo "option inconnue : $1" >&2; usage 1 ;;
++	esac
++done
++
++[[ "${REVISION}" =~ ^[0-9A-Za-z.+~]+$ ]] || die "révision Debian invalide : ${REVISION}"
++
++for tool in dpkg-deb find gzip install sed sort md5sum; do
++	command -v "${tool}" >/dev/null 2>&1 || die "outil manquant : ${tool} (apt install dpkg-dev)"
++done
++
++[[ -f "${DRV_DIR}/dkms.conf" && -f "${DRV_DIR}/Makefile" ]] || die "sources introuvables dans ${DRV_DIR}"
++[[ -f "${UAPI_HDR}" ]] || die "en-tête UAPI introuvable : ${UAPI_HDR}"
++
++# Une seule source de vérité pour la version : dkms.conf
++PKG_NAME="$(sed -n 's/^PACKAGE_NAME="\(.*\)"/\1/p' "${DRV_DIR}/dkms.conf")"
++PKG_VERSION="$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' "${DRV_DIR}/dkms.conf")"
++[[ -n "${PKG_NAME}" && "${PKG_VERSION}" =~ ^[0-9][0-9A-Za-z.+~]*$ ]] || \
++	die "PACKAGE_NAME/PACKAGE_VERSION invalides dans dkms.conf"
++DEB_VERSION="${PKG_VERSION}-${REVISION}"
++
++if [[ -z "${DEB_MAINTAINER:-}" ]]; then
++	DEB_MAINTAINER="$(git -C "${TOP_DIR}" log -1 --format='%an <%ae>' 2>/dev/null || true)"
++	[[ -n "${DEB_MAINTAINER}" ]] || DEB_MAINTAINER="aipu packager <root@localhost>"
++fi
++
++# Reproductibilité : date du dernier commit si disponible
++if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
++	SOURCE_DATE_EPOCH="$(git -C "${TOP_DIR}" log -1 --format=%ct 2>/dev/null || date +%s)"
++fi
++export SOURCE_DATE_EPOCH
++BUILD_DATE_RFC2822="$(LC_ALL=C date -u -d "@${SOURCE_DATE_EPOCH}" -R)"
++
++mkdir -p "${OUTPUT_DIR}"
++OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
++
++STAGE="$(mktemp -d "${TMPDIR:-/tmp}/aipu-deb.XXXXXX")"
++trap 'rm -rf "${STAGE}"' EXIT
++
++# --------------------------------------------------------------- helpers
++
++# Substitue les jetons @...@ d'un script mainteneur et l'installe en 0755.
++install_maint_script() {
++	local src="$1" dst="$2"
++	sed -e "s|@DKMS_NAME@|${PKG_NAME}|g" \
++	    -e "s|@DKMS_VERSION@|${PKG_VERSION}|g" \
++	    -e "s|@KVER@|${KVER:-}|g" "${src}" > "${dst}"
++	chmod 0755 "${dst}"
++	# un jeton oublié produirait un script silencieusement faux
++	if grep -q '@[A-Z_]*@' "${dst}"; then
++		die "jeton non substitué dans $(basename "${dst}")"
++	fi
++	sh -n "${dst}" || die "erreur de syntaxe dans $(basename "${dst}")"
++}
++
++# Documentation Debian minimale (copyright + changelog compressé -n9).
++install_docs() {
++	local root="$1" pkg="$2"
++	local doc="${root}/usr/share/doc/${pkg}"
++	install -d -m 0755 "${doc}"
++	cat > "${doc}/copyright" <<-EOF
++	Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
++	Upstream-Name: aipu (ArmChina Zhouyi NPU kernel driver)
++	Source: https://github.com/Trak-unixbased/cix_opensource__npu_driver
++
++	Files: *
++	Copyright: 2023-2025 Arm Technology (China) Co. Ltd.
++	           2024 Cix Technology Group Co., Ltd.
++	License: GPL-2.0
++	 On Debian systems, the full text of the GNU General Public License
++	 version 2 can be found in /usr/share/common-licenses/GPL-2.
++	EOF
++	cat > "${doc}/changelog.Debian" <<-EOF
++	${pkg} (${DEB_VERSION}) unstable; urgency=medium
++
++	  * Linux 7.x / Ubuntu 26.04: MAX_PAGE_ORDER, IOMMU cookie layout (>= 6.15),
++	    IRQF_ONESHOT without thread, region-list locking usable from IRQ.
++	  * Security: u32 partition/core IDs, mmap ownership checks, bounded
++	    QUERY_STATUS, /dev/aipu 0660 + udev rule (group render, uaccess).
++	  * SKY1 glue: balanced runtime PM, ACPI/DT error paths, void remove().
++
++	 -- ${DEB_MAINTAINER}  ${BUILD_DATE_RFC2822}
++	EOF
++	gzip -9n "${doc}/changelog.Debian"
++}
++
++# Fichiers communs : règle udev + en-tête UAPI pour l'UMD (NOE/Compass).
++install_common_files() {
++	local root="$1"
++	install -D -m 0644 "${SCRIPT_DIR}/60-aipu.rules" "${root}/usr/lib/udev/rules.d/60-aipu.rules"
++	install -D -m 0644 "${UAPI_HDR}" "${root}/usr/include/misc/armchina_aipu.h"
++}
++
++# md5sums, horodatage reproductible, construction et contrôle du .deb.
++finalize_deb() {
++	local root="$1" deb="$2"
++	( cd "${root}" && find . -path ./DEBIAN -prune -o -type f -print0 | LC_ALL=C sort -z | \
++		sed -z 's|^\./||' | xargs -0 -r md5sum ) > "${root}/DEBIAN/md5sums"
++	chmod 0644 "${root}/DEBIAN/md5sums"
++	find "${root}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
++
++	dpkg-deb --root-owner-group -Zxz --build "${root}" "${deb}" >/dev/null
++	dpkg-deb --info "${deb}" >/dev/null || die "paquet illisible : ${deb}"
++	info "paquet construit : ${deb}"
++	if command -v lintian >/dev/null 2>&1; then
++		lintian --tag-display-limit 0 "${deb}" || true
++	fi
++}
++
++# ------------------------------------------------------------- mode DKMS
++build_dkms() {
++	local pkg="${PKG_NAME}-dkms"
++	local root="${STAGE}/${pkg}"
++	local srcdst="${root}/usr/src/${PKG_NAME}-${PKG_VERSION}"
++	local installed_kb
++
++	info "mode DKMS : ${pkg} ${DEB_VERSION}"
++	install -d -m 0755 "${root}/DEBIAN" "${srcdst}"
++
++	# Sources seulement : on exclut tout artefact d'une compilation locale
++	# (sinon DKMS pourrait relier un .o compilé pour un autre noyau).
++	( cd "${DRV_DIR}" && find . -type f \
++		! -name '*.o' ! -name '*.ko' ! -name '*.mod' ! -name '*.mod.c' \
++		! -name '*.cmd' ! -name '*.a' ! -name 'Module.symvers' \
++		! -name 'modules.order' ! -name '*.dwo' ! -name '.*.d' \
++		-print0 | LC_ALL=C sort -z ) | \
++	while IFS= read -r -d '' f; do
++		install -D -m 0644 "${DRV_DIR}/${f#./}" "${srcdst}/${f#./}"
++	done
++	[[ -f "${srcdst}/dkms.conf" && -f "${srcdst}/armchina-npu/aipu.c" ]] || \
++		die "copie des sources incomplète"
++
++	install_common_files "${root}"
++	install_docs "${root}" "${pkg}"
++	install_maint_script "${SCRIPT_DIR}/debian/postinst.dkms" "${root}/DEBIAN/postinst"
++	install_maint_script "${SCRIPT_DIR}/debian/prerm.dkms"    "${root}/DEBIAN/prerm"
++
++	installed_kb="$(du -sk --exclude=DEBIAN "${root}" | cut -f1)"
++	cat > "${root}/DEBIAN/control" <<-EOF
++	Package: ${pkg}
++	Version: ${DEB_VERSION}
++	Architecture: all
++	Maintainer: ${DEB_MAINTAINER}
++	Installed-Size: ${installed_kb}
++	Depends: dkms (>= 3.0), kmod, udev
++	Recommends: linux-headers-generic | linux-headers-arm64
++	Conflicts: ${PKG_NAME}-modules
++	Section: kernel
++	Priority: optional
++	Homepage: https://github.com/Trak-unixbased/cix_opensource__npu_driver
++	Description: ArmChina Zhouyi V3 NPU driver (DKMS) for CIX SKY1 / CD8180
++	 Kernel driver for the AI accelerator of the CIX SKY1 / CD8180 SoC
++	 (Orange Pi 6 Plus, Radxa Orion O6). It exposes /dev/aipu to the
++	 Compass NOE user-mode driver.
++	 .
++	 The module is built by DKMS for every installed kernel (Linux 7.x,
++	 Ubuntu 26.04 LTS arm64) and signed with the DKMS MOK key when
++	 Secure Boot is enabled. A udev rule grants access to the "render"
++	 group and to the active local session.
++	EOF
++
++	finalize_deb "${root}" "${OUTPUT_DIR}/${pkg}_${DEB_VERSION}_all.deb"
++}
++
++# --------------------------------------------- mode module précompilé
++build_kmod() {
++	local root pkg ko modinfo_arch
++
++	[[ -n "${KDIR}" ]] || KDIR="/lib/modules/$(uname -r)/build"
++	[[ -f "${KDIR}/include/config/kernel.release" ]] || \
++		die "KDIR '${KDIR}' n'est pas un arbre noyau configuré (apt install linux-headers-\$(uname -r))"
++	KVER="$(cat "${KDIR}/include/config/kernel.release")"
++	[[ "${KVER}" =~ ^[0-9A-Za-z.+~_-]+$ ]] || die "version noyau inattendue : ${KVER}"
++
++	# nom de paquet Debian : minuscules, sans '_'
++	pkg="${PKG_NAME}-modules-$(echo "${KVER}" | tr 'A-Z_' 'a-z-')"
++	root="${STAGE}/${pkg}"
++	info "mode module précompilé : ${pkg} ${DEB_VERSION} (noyau ${KVER})"
++
++	# Compilation hors de l'arbre source : copie dans le répertoire de travail
++	cp -a "${DRV_DIR}" "${STAGE}/build"
++	make -C "${STAGE}/build" KDIR="${KDIR}" ARCH=arm64 \
++		${CROSS:+CROSS_COMPILE="${CROSS}"} clean >/dev/null 2>&1 || true
++	make -C "${STAGE}/build" KDIR="${KDIR}" ARCH=arm64 \
++		${CROSS:+CROSS_COMPILE="${CROSS}"} modules
++	ko="${STAGE}/build/aipu.ko"
++	[[ -f "${ko}" ]] || die "aipu.ko non produit"
++
++	# Garde-fous : bonne architecture et bon vermagic
++	modinfo_arch="$(LC_ALL=C file -b "${ko}" 2>/dev/null || true)"
++	[[ -z "${modinfo_arch}" || "${modinfo_arch}" == *aarch64* ]] || \
++		die "aipu.ko n'est pas un objet aarch64 : ${modinfo_arch}"
++	if command -v modinfo >/dev/null 2>&1; then
++		modinfo -F vermagic "${ko}" | grep -q "^${KVER} " || \
++			die "vermagic de aipu.ko ne correspond pas à ${KVER}"
++	fi
++
++	# Informations de débogage retirées (comme les modules Ubuntu) : ~4x plus
++	# petit. Ne pas le faire sur un module déjà signé (signature invalidée).
++	if command -v "${CROSS}strip" >/dev/null 2>&1 && \
++	   ! tail -c 28 "${ko}" | grep -q "Module signature appended"; then
++		"${CROSS}strip" --strip-debug "${ko}"
++	fi
++
++	install -d -m 0755 "${root}/DEBIAN"
++	install -D -m 0644 "${ko}" "${root}/lib/modules/${KVER}/updates/aipu.ko"
++	install_common_files "${root}"
++	install_docs "${root}" "${pkg}"
++	install_maint_script "${SCRIPT_DIR}/debian/postinst.kmod" "${root}/DEBIAN/postinst"
++	install_maint_script "${SCRIPT_DIR}/debian/postrm.kmod"   "${root}/DEBIAN/postrm"
++
++	cat > "${root}/DEBIAN/control" <<-EOF
++	Package: ${pkg}
++	Version: ${DEB_VERSION}
++	Architecture: arm64
++	Maintainer: ${DEB_MAINTAINER}
++	Installed-Size: $(du -sk --exclude=DEBIAN "${root}" | cut -f1)
++	Depends: kmod, udev
++	Recommends: linux-image-${KVER}
++	Provides: ${PKG_NAME}-modules
++	Conflicts: ${PKG_NAME}-dkms
++	Section: kernel
++	Priority: optional
++	Description: ArmChina Zhouyi V3 NPU driver for CIX SKY1 (kernel ${KVER})
++	 Prebuilt aipu.ko for Linux ${KVER} (CIX SKY1 / CD8180, Orange Pi 6 Plus).
++	 Prefer the ${PKG_NAME}-dkms package, which follows kernel updates.
++	EOF
++
++	finalize_deb "${root}" "${OUTPUT_DIR}/${pkg}_${DEB_VERSION}_arm64.deb"
++}
++
++case "${MODE}" in
++dkms) build_dkms ;;
++kmod) build_kmod ;;
++esac
+diff --git a/packaging/debian/postinst.dkms b/packaging/debian/postinst.dkms
+new file mode 100644
+index 0000000..83cd3cf
+--- /dev/null
++++ b/packaging/debian/postinst.dkms
+@@ -0,0 +1,34 @@
++#!/bin/sh
++# postinst — aipu-dkms : enregistre, compile et installe le module via DKMS.
++set -e
++
++NAME=@DKMS_NAME@
++VERSION=@DKMS_VERSION@
++
++case "$1" in
++configure)
++	# Méthode standard Debian (identique à dh_dkms) quand elle est disponible :
++	# gère tous les noyaux dont les en-têtes sont installés, y compris en chroot.
++	if [ -x /usr/lib/dkms/common.postinst ]; then
++		/usr/lib/dkms/common.postinst "$NAME" "$VERSION" "" "" "$2" || true
++	else
++		dkms add -m "$NAME" -v "$VERSION" >/dev/null 2>&1 || true
++		dkms autoinstall || true
++	fi
++
++	# Règle udev : appliquer immédiatement les droits sur /dev/aipu.
++	if command -v udevadm >/dev/null 2>&1; then
++		udevadm control --reload-rules >/dev/null 2>&1 || true
++		udevadm trigger --subsystem-match=misc --sysname-match=aipu >/dev/null 2>&1 || true
++	fi
++
++	# Chargement à chaud uniquement si le NPU est présent (DT ou ACPI) ;
++	# sinon le chargement automatique au démarrage (modalias) suffit.
++	if grep -qs -e 'armchina,zhouyi' -e 'CIXH4000' /sys/bus/platform/devices/*/modalias 2>/dev/null; then
++		modprobe "$NAME" >/dev/null 2>&1 || \
++			echo "aipu-dkms: modprobe $NAME a échoué, voir 'dmesg | grep -i aipu'" >&2
++	fi
++	;;
++esac
++
++exit 0
+diff --git a/packaging/debian/postinst.kmod b/packaging/debian/postinst.kmod
+new file mode 100644
+index 0000000..3b07965
+--- /dev/null
++++ b/packaging/debian/postinst.kmod
+@@ -0,0 +1,21 @@
++#!/bin/sh
++# postinst — aipu-modules-<kver> : module précompilé pour UN noyau donné.
++set -e
++
++KVER=@KVER@
++
++case "$1" in
++configure)
++	depmod -a "$KVER" || true
++	if command -v udevadm >/dev/null 2>&1; then
++		udevadm control --reload-rules >/dev/null 2>&1 || true
++	fi
++	if [ "$(uname -r)" = "$KVER" ] && \
++	   grep -qs -e 'armchina,zhouyi' -e 'CIXH4000' /sys/bus/platform/devices/*/modalias 2>/dev/null; then
++		modprobe aipu >/dev/null 2>&1 || \
++			echo "aipu-modules: modprobe aipu a échoué, voir 'dmesg | grep -i aipu'" >&2
++	fi
++	;;
++esac
++
++exit 0
+diff --git a/packaging/debian/postrm.kmod b/packaging/debian/postrm.kmod
+new file mode 100644
+index 0000000..ed99e68
+--- /dev/null
++++ b/packaging/debian/postrm.kmod
+@@ -0,0 +1,15 @@
++#!/bin/sh
++# postrm — aipu-modules-<kver> : met à jour modules.dep après retrait.
++set -e
++
++KVER=@KVER@
++
++case "$1" in
++remove|purge)
++	if [ -d "/lib/modules/$KVER" ]; then
++		depmod -a "$KVER" || true
++	fi
++	;;
++esac
++
++exit 0
+diff --git a/packaging/debian/prerm.dkms b/packaging/debian/prerm.dkms
+new file mode 100644
+index 0000000..de4c0f7
+--- /dev/null
++++ b/packaging/debian/prerm.dkms
+@@ -0,0 +1,21 @@
++#!/bin/sh
++# prerm — aipu-dkms : décharge le module et le retire de DKMS.
++set -e
++
++NAME=@DKMS_NAME@
++VERSION=@DKMS_VERSION@
++
++case "$1" in
++remove|upgrade|deconfigure)
++	# Échoue sans conséquence si /dev/aipu est ouvert (module occupé).
++	modprobe -r "$NAME" >/dev/null 2>&1 || true
++
++	if [ -x /usr/lib/dkms/common.prerm ]; then
++		/usr/lib/dkms/common.prerm "$NAME" "$VERSION" || true
++	elif command -v dkms >/dev/null 2>&1; then
++		dkms remove -m "$NAME" -v "$VERSION" --all >/dev/null 2>&1 || true
++	fi
++	;;
++esac
++
++exit 0
+diff --git a/tests/qemu/init.c b/tests/qemu/init.c
+new file mode 100644
+index 0000000..2ce4bfd
+--- /dev/null
++++ b/tests/qemu/init.c
+@@ -0,0 +1,90 @@
++/*
++ * init minimal (PID 1) pour le test QEMU du module aipu.ko (tests/qemu/run.sh) :
++ * chargement, sonde sur registres émulés, tests ioctl si /dev/aipu existe,
++ * déchargement, puis deuxième cycle pour vérifier qu'aucun état global ne fuit.
++ */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/mount.h>
++#include <sys/reboot.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++
++static void cat(const char *path, const char *filter)
++{
++	char line[512];
++	FILE *f = fopen(path, "r");
++
++	if (!f) {
++		printf("TEST: cannot open %s: %s\n", path, strerror(errno));
++		return;
++	}
++	while (fgets(line, sizeof(line), f))
++		if (!filter || strstr(line, filter))
++			printf("TEST: %s: %s", path, line);
++	fclose(f);
++}
++
++int run_ioctl_tests(void);
++
++static int load(void)
++{
++	int fd = open("/aipu.ko", O_RDONLY | O_CLOEXEC);
++	long r;
++
++	if (fd < 0) {
++		printf("TEST: open aipu.ko: %s\n", strerror(errno));
++		return -1;
++	}
++	r = syscall(SYS_finit_module, fd, "", 0);
++	printf("TEST: finit_module -> %ld (%s)\n", r, r ? strerror(errno) : "ok");
++	close(fd);
++	return (int)r;
++}
++
++static int unload(void)
++{
++	long r = syscall(SYS_delete_module, "aipu", O_NONBLOCK);
++
++	printf("TEST: delete_module -> %ld (%s)\n", r, r ? strerror(errno) : "ok");
++	return (int)r;
++}
++
++int main(void)
++{
++	struct stat st;
++	int cycle;
++	int fails = 0;
++
++	mount("proc", "/proc", "proc", 0, NULL);
++	mount("sysfs", "/sys", "sysfs", 0, NULL);
++	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
++
++	for (cycle = 1; cycle <= 2; cycle++) {
++		printf("TEST: ===== cycle %d =====\n", cycle);
++		if (load())
++			fails++;
++		sleep(1);
++		printf("TEST: /dev/aipu %s\n", stat("/dev/aipu", &st) ? "absent" : "present");
++		if (!stat("/dev/aipu", &st)) {
++			printf("TEST: /dev/aipu mode %o\n", st.st_mode & 07777);
++			fails += run_ioctl_tests();
++		}
++		cat("/proc/modules", "aipu");
++		cat("/proc/iomem", "aipu");
++		if (unload())
++			fails++;
++		cat("/proc/modules", "aipu");
++		cat("/proc/slabinfo", "aipu");
++	}
++
++	printf("TEST: RESULT %s (fails=%d)\n", fails ? "FAIL" : "PASS", fails);
++	fflush(stdout);
++	sync();
++	reboot(RB_POWER_OFF);
++	return 0;
++}
+diff --git a/tests/qemu/ioctl_test.c b/tests/qemu/ioctl_test.c
+new file mode 100644
+index 0000000..06fae3d
+--- /dev/null
++++ b/tests/qemu/ioctl_test.c
+@@ -0,0 +1,120 @@
++/*
++ * Test d'exécution des ioctl de /dev/aipu (QEMU, registres émulés en RAM).
++ * Vérifie les corrections de sécurité : propriétaire mmap/FREE_BUF,
++ * partition_id négatif, QUERY_STATUS borné, tailles invalides.
++ */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include "armchina_aipu.h"
++
++static int fails;
++
++#define EXPECT(cond, fmt, ...) do { \
++	if (cond) printf("TEST: ok   " fmt "\n", ##__VA_ARGS__); \
++	else { printf("TEST: FAIL " fmt " (errno=%d %s)\n", ##__VA_ARGS__, errno, strerror(errno)); fails++; } \
++} while (0)
++
++int run_ioctl_tests(void)
++{
++	struct aipu_cap cap;
++	struct aipu_buf_request req;
++	struct aipu_buf_desc desc;
++	struct aipu_job_desc job;
++	struct aipu_job_status_desc st[4];
++	struct aipu_job_status_query q;
++	char ver[16] = { 0 };
++	void *p1, *p2;
++	int fd1, fd2, r;
++
++	fails = 0;
++
++	fd1 = open("/dev/aipu", O_RDWR);
++	fd2 = open("/dev/aipu", O_RDWR);
++	EXPECT(fd1 >= 0 && fd2 >= 0, "open /dev/aipu x2");
++	if (fd1 < 0 || fd2 < 0)
++		return ++fails;
++
++	memset(&cap, 0, sizeof(cap));
++	r = ioctl(fd1, AIPU_IOCTL_QUERY_CAP, &cap);
++	EXPECT(r == 0 && cap.partition_cnt == 1, "QUERY_CAP partitions=%u asid0=0x%llx",
++	       cap.partition_cnt, (unsigned long long)cap.asid_base[0]);
++
++	r = ioctl(fd1, AIPU_IOCTL_GET_DRIVER_VERSION, ver);
++	EXPECT(r == 0 && !strcmp(ver, "5.11.0"), "GET_DRIVER_VERSION '%s'", ver);
++
++	memset(&req, 0, sizeof(req));
++	req.bytes = 64 * 1024;
++	req.align_in_page = 1;
++	req.data_type = AIPU_MM_DATA_TYPE_REUSE;
++	r = ioctl(fd1, AIPU_IOCTL_REQ_BUF, &req);
++	EXPECT(r == 0 && req.desc.pa, "REQ_BUF 64K -> pa 0x%llx bytes 0x%llx",
++	       (unsigned long long)req.desc.pa, (unsigned long long)req.desc.bytes);
++	desc = req.desc;
++
++	p1 = mmap(NULL, 64 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED, fd1, desc.pa);
++	EXPECT(p1 != MAP_FAILED, "mmap by owner");
++	if (p1 != MAP_FAILED) {
++		memset(p1, 0x5a, 64 * 1024);
++		EXPECT(((unsigned char *)p1)[4095] == 0x5a, "write/read through mapping");
++	}
++
++	errno = 0;
++	p2 = mmap(NULL, 64 * 1024, PROT_READ, MAP_SHARED, fd2, desc.pa);
++	EXPECT(p2 == MAP_FAILED && errno == EACCES, "mmap by other fd refused (EACCES)");
++
++	errno = 0;
++	p2 = mmap(NULL, 128 * 1024, PROT_READ, MAP_SHARED, fd1, desc.pa);
++	EXPECT(p2 == MAP_FAILED, "mmap larger than allocation refused");
++
++	errno = 0;
++	r = ioctl(fd2, AIPU_IOCTL_FREE_BUF, &desc);
++	EXPECT(r == -1 && errno == EACCES, "FREE_BUF by other fd refused (EACCES)");
++
++	r = ioctl(fd1, AIPU_IOCTL_BUF_CACHE_FLUSH, &desc);
++	EXPECT(r == 0, "BUF_CACHE_FLUSH (buffer range only)");
++	r = ioctl(fd1, AIPU_IOCTL_BUF_CACHE_INVALID, &desc);
++	EXPECT(r == 0, "BUF_CACHE_INVALID (buffer range only)");
++
++	memset(&req, 0, sizeof(req));
++	req.bytes = 8ULL << 30;
++	req.align_in_page = 1;
++	errno = 0;
++	r = ioctl(fd1, AIPU_IOCTL_REQ_BUF, &req);
++	EXPECT(r == -1 && errno == EINVAL, "REQ_BUF 8 GiB refused (EINVAL)");
++
++	memset(&job, 0, sizeof(job));
++	job.aipu_arch = AIPU_ARCH_ZHOUYI;
++	job.aipu_version = AIPU_ISA_VERSION_ZHOUYI_V3;
++	job.partition_id = 0x80000000u;
++	errno = 0;
++	r = ioctl(fd1, AIPU_IOCTL_SCHEDULE_JOB, &job);
++	EXPECT(r == -1 && errno == EINVAL, "SCHEDULE_JOB partition_id=0x80000000 refused");
++
++	memset(&q, 0, sizeof(q));
++	q.max_cnt = 0xffffffffu;
++	q.status = st;
++	r = ioctl(fd1, AIPU_IOCTL_QUERY_STATUS, &q);
++	EXPECT(r == 0 && q.poll_cnt == 0, "QUERY_STATUS max_cnt=0xffffffff bounded");
++
++	if (p1 != MAP_FAILED)
++		munmap(p1, 64 * 1024);
++	r = ioctl(fd1, AIPU_IOCTL_FREE_BUF, &desc);
++	EXPECT(r == 0, "FREE_BUF by owner");
++
++	/* tampon laissé alloué : doit être libéré par release() */
++	memset(&req, 0, sizeof(req));
++	req.bytes = 4096;
++	req.align_in_page = 1;
++	r = ioctl(fd2, AIPU_IOCTL_REQ_BUF, &req);
++	EXPECT(r == 0, "REQ_BUF on fd2 (left for release())");
++
++	close(fd1);
++	close(fd2);
++	return fails;
++}
+diff --git a/tests/qemu/run.sh b/tests/qemu/run.sh
+new file mode 100755
+index 0000000..ee5b95a
+--- /dev/null
++++ b/tests/qemu/run.sh
+@@ -0,0 +1,84 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: GPL-2.0
++#
++# Test d'exécution du pilote sous QEMU (sans carte) : machine "virt" arm64
++# avec SMMUv3, nœud NPU ajouté au DTB, registres NPU émulés par de la RAM
++# située au-delà de "mem=" (préchargée via -device loader).
++#
++# Couvre : chargement/déchargement x2, sonde avec IOMMU (réservation des
++# fenêtres IOVA, région de 3 Go), PM runtime, ioctl (mmap/FREE_BUF
++# propriétaire, tailles, partition_id négatif, QUERY_STATUS borné).
++# Ne couvre PAS : exécution d'un vrai job NPU, IRQ, chemin ACPI.
++#
++# La RAM ne simule pas le bit "soft reset done" : le module de TEST est
++# compilé à partir d'une copie où v3_global_soft_reset() renvoie 0.
++#
++# Prérequis : gcc-aarch64-linux-gnu, qemu-system-arm, device-tree-compiler,
++# cpio ; un noyau arm64 compilé (KDIR) avec Module.symvers et son Image.
++#
++# Usage : tests/qemu/run.sh /chemin/linux-7.0
++
++set -euo pipefail
++
++KDIR="${1:?usage: $0 <KDIR noyau arm64 compilé>}"
++CROSS="${CROSS_COMPILE:-aarch64-linux-gnu-}"
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++TOP="$(cd "${HERE}/../.." && pwd)"
++IMAGE="${KDIR}/arch/arm64/boot/Image"
++WORK="$(mktemp -d "${TMPDIR:-/tmp}/aipu-qemu.XXXXXX")"
++trap 'rm -rf "${WORK}"' EXIT
++
++[[ -f "${IMAGE}" ]] || { echo "Image absente : make -C ${KDIR} ARCH=arm64 Image" >&2; exit 1; }
++
++# 1) module de test (copie + contournement du soft reset)
++cp -a "${TOP}/driver" "${WORK}/drv"
++sed -i 's|\treturn zhouyi_soft_reset(&aipu->reg, TSM_SOFT_RESET_REG, aipu->reset_delay_us);|\tzhouyi_soft_reset(\&aipu->reg, TSM_SOFT_RESET_REG, aipu->reset_delay_us);\n\treturn 0; /* TEST QEMU */|' \
++	"${WORK}/drv/armchina-npu/zhouyi/v3_priv.c"
++grep -q "TEST QEMU" "${WORK}/drv/armchina-npu/zhouyi/v3_priv.c" || { echo "patch de test non appliqué" >&2; exit 1; }
++make -s -C "${WORK}/drv" KDIR="${KDIR}" ARCH=arm64 CROSS_COMPILE="${CROSS}" modules
++
++# 2) init statique + initramfs
++"${CROSS}gcc" -static -O2 -Wall -I"${TOP}/driver/armchina-npu/include" \
++	-o "${WORK}/init" "${HERE}/init.c" "${HERE}/ioctl_test.c"
++mkdir -p "${WORK}/root/proc" "${WORK}/root/sys" "${WORK}/root/dev"
++cp "${WORK}/init" "${WORK}/root/init"
++cp "${WORK}/drv/aipu.ko" "${WORK}/root/aipu.ko"
++( cd "${WORK}/root" && find . | cpio -o -H newc --quiet | gzip -1 > "${WORK}/initramfs.gz" )
++
++# 3) DTB virt + nœud NPU derrière le SMMUv3 (phandle lu dans le DTB)
++QEMU=(qemu-system-aarch64 -machine virt,gic-version=3,iommu=smmuv3 -cpu cortex-a72 -smp 2 -m 5G)
++"${QEMU[@]}" -machine dumpdtb="${WORK}/virt.dtb" -nographic >/dev/null 2>&1 || true
++dtc -q -I dtb -O dts -o "${WORK}/virt.dts" "${WORK}/virt.dtb"
++SMMU_PH="$(awk '/smmuv3@/{f=1} f&&/phandle/{gsub(/[<>;]/,"",$3); print $3; exit}' "${WORK}/virt.dts")"
++[[ -n "${SMMU_PH}" ]] || { echo "phandle SMMUv3 introuvable" >&2; exit 1; }
++python3 - "${WORK}/virt.dts" "${SMMU_PH}" <<'EOF'
++import sys
++p, ph = sys.argv[1], sys.argv[2]
++s = open(p).read()
++node = '''
++	npu@170000000 {
++		compatible = "armchina,zhouyi-v3";
++		reg = <0x01 0x70000000 0x00 0x10000>;
++		interrupts = <0x00 0x64 0x04>;
++		iommus = <%s 0x100>;
++	};
++''' % ph
++i = s.rindex('};')
++open(p, 'w').write(s[:i] + node + s[i:])
++EOF
++dtc -q -I dts -O dtb -o "${WORK}/virt-npu.dtb" "${WORK}/virt.dts"
++
++# 4) démarrage ; registres : révision V3 (0x50), build info (0x14), cluster 0 (0xC00)
++timeout 900 "${QEMU[@]}" -nographic -no-reboot \
++	-kernel "${IMAGE}" -initrd "${WORK}/initramfs.gz" -dtb "${WORK}/virt-npu.dtb" \
++	-device loader,addr=0x170000050,data=0x10003,data-len=4 \
++	-device loader,addr=0x170000014,data=0x00010000,data-len=4 \
++	-device loader,addr=0x170000c00,data=0x1301,data-len=4 \
++	-append "console=ttyAMA0 mem=4608M rdinit=/init panic=-1" | tee "${WORK}/boot.log" | grep -E '^TEST:'
++
++if grep -qE 'WARNING:|BUG:|Oops|Internal error|Objects remaining' "${WORK}/boot.log"; then
++	echo "ÉCHEC : avertissement/erreur noyau dans le journal" >&2
++	grep -nE 'WARNING:|BUG:|Oops|Internal error|Objects remaining' "${WORK}/boot.log" >&2
++	exit 1
++fi
++grep -q 'TEST: RESULT PASS' "${WORK}/boot.log"
